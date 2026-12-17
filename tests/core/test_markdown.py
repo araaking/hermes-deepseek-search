@@ -73,3 +73,32 @@ def test_unterminated_fence_keeps_rest_literal():
 
 def test_line_endings_preserved():
     assert unescape_markdown("\\# a\r\n\\- b\r\n") == "# a\r\n- b\r\n"
+
+
+def test_backtick_fence_with_backtick_in_info_is_prose():
+    raw = "```inline \\- code``` then \\- prose\nMore \\# prose\n"
+    assert unescape_markdown(raw) == "```inline \\- code``` then - prose\nMore # prose\n"
+
+
+def test_multiline_inline_code_span_kept_literal():
+    raw = "Check `foo\n\\- bar` and \\- baz"
+    assert unescape_markdown(raw) == "Check `foo\n\\- bar` and - baz"
+
+
+def test_blank_line_bounds_unclosed_backtick_and_skips_plain_paragraph():
+    raw = "Para 1 ` unclosed\n\nPlain paragraph\n\nPara 3 \\# heading\n"
+    assert unescape_markdown(raw) == "Para 1 ` unclosed\n\nPlain paragraph\n\nPara 3 # heading\n"
+
+
+def test_escaped_backslash_before_code_span():
+    assert unescape_markdown(r"\\`a\-b` \-") == r"\`a\-b` -"
+
+
+def test_paragraph_interrupted_by_fence():
+    raw = "Para \\# 1\n```python\n\\# code\n```\n"
+    assert unescape_markdown(raw) == "Para # 1\n```python\n\\# code\n```\n"
+
+
+def test_four_space_indent_not_treated_as_fence():
+    raw = "    ```\n    \\#\n"
+    assert unescape_markdown(raw) == "    ```\n    #\n"

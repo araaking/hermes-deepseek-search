@@ -63,10 +63,35 @@ def _error(status: int, message: str = "boom", headers: dict[str, str] | None = 
 
 
 class TestConstruction:
-    @pytest.mark.parametrize("key", ["", "   "])
+    @pytest.mark.parametrize("key", ["", "   ", None])
     def test_missing_key_raises(self, key):
         with pytest.raises(MissingApiKeyError, match="DEEPSEEK_API_KEY"):
             DeepSeekClient(key)
+
+    @pytest.mark.parametrize("key", [123, "sk-abc\r\nEvil: 1", "sk-abc\u2014def", "sk-a b"])
+    def test_invalid_key_chars_rejected_with_validation_error(self, key):
+        with pytest.raises(ValidationError) as excinfo:
+            DeepSeekClient(key)
+        assert "sk-abc" not in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            ({"search_timeout": 0}, "search_timeout"),
+            ({"search_timeout": float("nan")}, "search_timeout"),
+            ({"search_timeout": True}, "search_timeout"),
+            ({"fetch_timeout": -1}, "fetch_timeout"),
+            ({"backoff_base": -0.1}, "backoff_base"),
+            ({"backoff_cap": float("inf")}, "backoff_cap"),
+            ({"max_retries": -1}, "max_retries"),
+            ({"max_retries": True}, "max_retries"),
+            ({"max_response_bytes": 0}, "max_response_bytes"),
+            ({"max_response_bytes": False}, "max_response_bytes"),
+        ],
+    )
+    def test_invalid_numeric_options_rejected(self, kwargs, match):
+        with pytest.raises(ValidationError, match=match):
+            DeepSeekClient("sk-test", **kwargs)
 
     def test_from_env_missing_raises(self, monkeypatch):
         monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
@@ -88,6 +113,11 @@ class TestConstruction:
         client = make_client(_ok({}))
         assert "sk-test" not in repr(client)
         assert "***" in repr(client)
+
+    async def test_aclose_before_any_request_and_idempotent(self, make_client):
+        client = make_client(_ok({"results": []}))
+        await client.aclose()
+        await client.aclose()
 
     async def test_aclose_idempotent(self, make_client):
         client = make_client(_ok({"results": []}))
@@ -195,11 +225,31 @@ class TestSearchParsing:
             with pytest.raises(ResponseParseError, match="results"):
                 await client.search("q")
 
+    async def test_search_need_content_and_ori_question_edge_cases(self, make_client, recorder):
+        item = {**_FULL_ITEM, "content": "Full body"}
+        async with make_client(_ok({"results": [item]})) as client:
+            resp = await client.search("q", need_content=True, ori_question="   ")
+        assert resp.results[0].content == "Full body"
+        assert "ori_question" not in recorder.body()
+
     async def test_junk_items_skipped(self, make_client):
-        items = [{"title": "no url"}, "str", None, {"title": "ok", "url": "https://ok.example"}]
+        items = [
+            {"title": "no url"},
+            {"title": "int url", "url": 123},
+            {"title": "blank url", "url": "   "},
+            "str",
+            None,
+            {"title": "ok", "url": "https://ok.example"},
+        ]
         async with make_client(_ok({"results": items})) as client:
             resp = await client.search("q")
         assert [r.url for r in resp.results] == ["https://ok.example"]
+
+    @pytest.mark.parametrize("content", [b"null", b"123", b'"error"', b"true", b'[{"url": "https://x.example"}]'])
+    async def test_scalar_or_non_empty_list_200_raises_parse_error(self, make_client, content):
+        async with make_client(httpx.Response(200, content=content)) as client:
+            with pytest.raises(ResponseParseError, match="results"):
+                await client.search("q")
 
     async def test_null_and_mistyped_fields_tolerated(self, make_client):
         item = {
@@ -251,6 +301,12 @@ class TestFetchParsing:
     async def test_non_object_body_raises(self, make_client):
         async with make_client(_ok([])) as client:
             with pytest.raises(ResponseParseError, match="JSON object"):
+                await client.fetch("https://example.com")
+
+    @pytest.mark.parametrize("payload", [{"title": 123, "content": "x"}, {"title": "T", "content": {"a": 1}}])
+    async def test_non_string_title_or_content_raises(self, make_client, payload):
+        async with make_client(_ok(payload)) as client:
+            with pytest.raises(ResponseParseError, match="must be a string"):
                 await client.fetch("https://example.com")
 
 
@@ -363,6 +419,9 @@ class TestBackoffDelay:
     def test_retry_after_capped(self):
         assert backoff_delay(0, base=0.5, cap=8.0, retry_after=100.0) == 30.0
 
+    def test_large_attempt_does_not_overflow(self):
+        assert backoff_delay(1500, base=0.5, cap=8.0, rand=lambda: 1.0) == 8.0
+
 
 # ---------------------------------------------------------------------------
 # Validation happens before any request (no cost)
@@ -439,3 +498,34 @@ class TestHardening:
             async with make_client(_ok({"results": []})) as client:
                 await client.search("very private question")
         assert "very private question" not in caplog.text
+
+    async def test_content_length_exceeding_limit_rejected_before_body(self, make_client):
+        resp = httpx.Response(200, content=b'{"results": []}', headers={"Content-Length": "100"})
+        async with make_client(resp, max_response_bytes=50) as client:
+            with pytest.raises(ResponseParseError, match="exceeded 50 bytes"):
+                await client.search("q")
+
+    async def test_streamed_body_exceeding_limit_rejected_even_without_content_length(self, make_client):
+        class _AsyncChunks(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'{"results": ['
+                yield b"x" * 100
+
+        resp = httpx.Response(200, stream=_AsyncChunks(), headers={"Content-Length": "not-an-int"})
+        async with make_client(resp, max_response_bytes=50) as client:
+            with pytest.raises(ResponseParseError, match="exceeded 50 bytes"):
+                await client.search("q")
+
+    async def test_oversized_error_body_truncated_and_still_typed(self, make_client, recorder):
+        big_error = b"<html>" + b"x" * (100 * 1024)
+        async with make_client(httpx.Response(502, content=big_error), max_retries=0) as client:
+            with pytest.raises(ServerError, match="HTTP 502"):
+                await client.search("q")
+        assert len(recorder.requests) == 1
+
+    async def test_other_httpx_error_wrapped_as_response_parse_error(self, make_client, recorder):
+        err = httpx.TooManyRedirects("redirect loop")
+        async with make_client(err) as client:
+            with pytest.raises(ResponseParseError, match="Unexpected DeepSeek Search HTTP error"):
+                await client.search("q")
+        assert len(recorder.requests) == 1

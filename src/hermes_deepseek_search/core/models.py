@@ -31,16 +31,24 @@ class SearchResult:
 
     @classmethod
     def from_api(cls, item: Mapping[str, Any]) -> SearchResult:
-        try:
-            score = float(item.get("rerank_score") or 0.0)
-        except (TypeError, ValueError):
+        raw_score = item.get("rerank_score")
+        if isinstance(raw_score, bool):
             score = 0.0
+        else:
+            try:
+                score = float(raw_score or 0.0)
+            except (TypeError, ValueError, OverflowError):
+                score = 0.0
         if not math.isfinite(score):  # "nan" would silently fail every >= comparison downstream
             score = 0.0
-        try:
-            authority = int(item.get("authority", -1))
-        except (TypeError, ValueError):
+        raw_auth = item.get("authority", -1)
+        if isinstance(raw_auth, bool):
             authority = -1
+        else:
+            try:
+                authority = int(raw_auth)
+            except (TypeError, ValueError, OverflowError):
+                authority = -1
         return cls(
             title=_str(item.get("title")),
             url=_str(item.get("url")),

@@ -78,8 +78,9 @@ class TestClampCount:
 
     def test_numeric_string_coerced(self):
         assert clamp_count("7") == 7
+        assert clamp_count(5.0) == 5
 
-    @pytest.mark.parametrize("count", ["abc", None, "7.5"])
+    @pytest.mark.parametrize("count", ["abc", None, "7.5", 7.5, True, False, float("inf"), float("nan")])
     def test_non_numeric_rejected(self, count):
         with pytest.raises(ValidationError):
             clamp_count(count)
@@ -113,9 +114,10 @@ class TestValidateLocalization:
     def test_blank_becomes_none(self, value):
         assert validate_localization(value) is None
 
-    def test_garbage_rejected(self):
-        with pytest.raises(ValidationError, match="IP address"):
-            validate_localization("not-ip")
+    @pytest.mark.parametrize("value", ["not-ip", "fe80::1%eth0", 123])
+    def test_garbage_rejected(self, value):
+        with pytest.raises(ValidationError, match="IP address|zone ID"):
+            validate_localization(value)
 
 
 # ---------------------------------------------------------------------------
@@ -148,6 +150,34 @@ class TestValidateUrl:
     def test_empty_rejected(self, url):
         with pytest.raises(ValidationError, match="empty"):
             validate_url(url)
+
+    def test_non_string_url_rejected(self):
+        with pytest.raises(ValidationError, match="string"):
+            validate_url(123)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("url", ["https://example.com:abc", "https://example.com:99999"])
+    def test_invalid_port_rejected(self, url):
+        with pytest.raises(ValidationError, match="malformed"):
+            validate_url(url)
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://user:hunter2@",
+            "ftp://user:hunter2@example.com",
+            "https://user:hunter2@[::1",
+            "https://user:hunter2@example.com/\t",
+        ],
+    )
+    def test_userinfo_not_leaked_in_other_errors(self, url):
+        with pytest.raises(ValidationError) as excinfo:
+            validate_url(url)
+        assert "hunter2" not in str(excinfo.value)
+
+    def test_at_in_path_not_treated_as_userinfo_in_preview(self):
+        with pytest.raises(ValidationError) as excinfo:
+            validate_url("ftp://example.com/user@path")
+        assert "example.com/user@path" in str(excinfo.value)
 
     def test_too_long_rejected(self):
         with pytest.raises(ValidationError, match="8192"):
@@ -188,7 +218,9 @@ class TestValidateBaseUrl:
     def test_accepted(self, url, expected):
         assert validate_base_url(url) == expected
 
-    @pytest.mark.parametrize("url", ["", "   ", "api.deepseek.com", "ftp://x.example", "https://", "https://a b.c"])
+    @pytest.mark.parametrize(
+        "url", ["", "   ", "api.deepseek.com", "ftp://x.example", "https://", "https://a b.c", 123]
+    )
     def test_rejected_shape(self, url):
         with pytest.raises(ValidationError, match="https:// URL with a host"):
             validate_base_url(url)
@@ -202,6 +234,13 @@ class TestValidateBaseUrl:
             validate_base_url("https://user:hunter2@proxy.example")
         assert "hunter2" not in str(excinfo.value)
 
-    def test_malformed_rejected(self):
+    @pytest.mark.parametrize("url", ["http://[::1", "https://proxy.example:abc", "https://proxy.example:99999"])
+    def test_malformed_rejected(self, url):
         with pytest.raises(ValidationError, match="not a valid URL"):
-            validate_base_url("http://[::1")
+            validate_base_url(url)
+
+    @pytest.mark.parametrize("url", ["https://proxy.example?token=secret", "https://proxy.example#frag"])
+    def test_query_or_fragment_rejected_without_echo(self, url):
+        with pytest.raises(ValidationError, match="query string or fragment") as excinfo:
+            validate_base_url(url)
+        assert "secret" not in str(excinfo.value)

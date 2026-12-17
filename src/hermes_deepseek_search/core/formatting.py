@@ -6,6 +6,7 @@ Lives in ``core`` because the Hermes adapter package cannot be imported outside 
 from __future__ import annotations
 
 from hermes_deepseek_search.core.models import SearchResult
+from hermes_deepseek_search.core.validation import MAX_QUERY_CHARS
 
 _DATE_CHARS = 10  # RFC 3339 "YYYY-MM-DD"
 
@@ -13,7 +14,7 @@ _DATE_CHARS = 10  # RFC 3339 "YYYY-MM-DD"
 def format_description(result: SearchResult) -> str:
     """Model-oriented description: the long ``summary`` (falls back to ``snippet``) plus one metadata line
     ``[site · YYYY-MM-DD · relevance 2.4/3 · authority 3/4]`` so recency and trust survive Hermes' 4-field row."""
-    body = (result.summary or result.snippet).strip()
+    body = result.summary.strip() or result.snippet.strip()
     meta: list[str] = []
     if result.site_name:
         meta.append(result.site_name)
@@ -28,4 +29,4 @@ def format_description(result: SearchResult) -> str:
 
 def truncation_notice(query: str) -> str:
     """Told to the model when ``validate_query`` shortened its query, so it knows what was actually searched."""
-    return f"Query was longer than 128 characters and was shortened to: {query!r}"
+    return f"Query was longer than {MAX_QUERY_CHARS} characters and was shortened to: {query!r}"

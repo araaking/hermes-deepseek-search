@@ -14,54 +14,85 @@ import re
 _PUNCTUATION = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
 _BACKTICKS = re.compile(r"`+")
+_SPECIAL = re.compile(r"[\\`]")
 
 
 def unescape_markdown(text: str) -> str:
     if "\\" not in text:
         return text
+    lines = text.splitlines(keepends=True)
     out: list[str] = []
     fence = ""  # the opening fence while inside a fenced code block
-    for line in text.splitlines(keepends=True):
+    i, n = 0, len(lines)
+    while i < n:
+        line = lines[i]
         match = _FENCE.match(line)
         if fence:
             if match and _closes(match.group(1), fence) and not line[match.end() :].strip():
                 fence = ""
             out.append(line)
-        elif match:
-            fence = match.group(1)
+            i += 1
+        elif _opens_fence(match, line):
+            fence = match.group(1)  # type: ignore[union-attr]
             out.append(line)
+            i += 1
+        elif not line.strip():
+            out.append(line)
+            i += 1
         else:
-            out.append(_unescape_line(line))
+            start = i
+            while i < n:
+                cur = lines[i]
+                if not cur.strip() or _opens_fence(_FENCE.match(cur), cur):
+                    break
+                i += 1
+            block = "".join(lines[start:i])
+            out.append(block if "\\" not in block else _unescape_prose(block))
     return "".join(out)
+
+
+def _opens_fence(match: re.Match[str] | None, line: str) -> bool:
+    if match is None:
+        return False
+    marker = match.group(1)
+    # CommonMark: a backtick fence's info string cannot contain backticks (otherwise it's inline code).
+    return not (marker.startswith("`") and "`" in line[match.end() :])
 
 
 def _closes(candidate: str, opening: str) -> bool:
     return candidate[0] == opening[0] and len(candidate) >= len(opening)
 
 
-def _unescape_line(line: str) -> str:
+def _unescape_prose(block: str) -> str:
     out: list[str] = []
-    i, n = 0, len(line)
+    i, n = 0, len(block)
     while i < n:
-        ch = line[i]
-        if ch == "\\" and i + 1 < n and line[i + 1] in _PUNCTUATION:
-            out.append(line[i + 1])
-            i += 2
-        elif ch == "`":
-            run = _BACKTICKS.match(line, i).end() - i
-            end = _code_span_end(line, i + run, run)
-            out.append(line[i:end])
-            i = end
+        hit = _SPECIAL.search(block, i)
+        if hit is None:
+            out.append(block[i:])
+            break
+        pos = hit.start()
+        if pos > i:
+            out.append(block[i:pos])
+        if block[pos] == "\\":
+            if pos + 1 < n and block[pos + 1] in _PUNCTUATION:
+                out.append(block[pos + 1])
+                i = pos + 2
+            else:
+                out.append("\\")
+                i = pos + 1
         else:
-            out.append(ch)
-            i += 1
+            run = _BACKTICKS.match(block, pos).end() - pos
+            end = _code_span_end(block, pos + run, run)
+            out.append(block[pos:end])
+            i = end
     return "".join(out)
 
 
-def _code_span_end(line: str, start: int, run: int) -> int:
+def _code_span_end(block: str, start: int, run: int) -> int:
     """Index just past the backtick run of exactly ``run`` that closes a code span opened before ``start``; when
     there is none, just past the opening run, which is then literal text."""
-    for match in _BACKTICKS.finditer(line, start):
+    for match in _BACKTICKS.finditer(block, start):
         if len(match.group()) == run:
             return match.end()
     return start

@@ -36,9 +36,11 @@ def validate_query(query: str) -> tuple[str, bool]:
 
 def clamp_count(count: int) -> int:
     """Coerce to int and clamp into 1..50."""
+    if isinstance(count, bool) or (isinstance(count, float) and not count.is_integer()):
+        raise ValidationError(f"count must be an integer between {MIN_COUNT} and {MAX_COUNT}.")
     try:
         n = int(count)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValidationError(f"count must be an integer between {MIN_COUNT} and {MAX_COUNT}.") from exc
     return max(MIN_COUNT, min(n, MAX_COUNT))
 
@@ -53,58 +55,89 @@ def validate_ori_question(ori_question: str | None) -> str | None:
 
 def validate_localization(localization: str | None) -> str | None:
     """Optional IP address used to localize results; blank → None, invalid → ValidationError."""
-    value = (localization or "").strip()
+    if localization is None:
+        return None
+    if not isinstance(localization, str):
+        raise ValidationError(f"localization must be an IP address, got {localization!r}.")
+    value = localization.strip()
     if not value:
         return None
     try:
-        ipaddress.ip_address(value)
+        addr = ipaddress.ip_address(value)
     except ValueError as exc:
         raise ValidationError(f"localization must be an IP address, got {value!r}.") from exc
+    if "%" in value or getattr(addr, "scope_id", None):
+        raise ValidationError(f"localization must not include a zone ID, got {value!r}.")
     return value
 
 
+def _safe_url_preview(u: str) -> str:
+    """Redact any userinfo in the authority section before cutting a preview for error messages."""
+    sep = u.find("://")
+    start = sep + 3 if sep != -1 else 0
+    end = len(u)
+    for ch in ("/", "?", "#"):
+        idx = u.find(ch, start)
+        if idx != -1 and idx < end:
+            end = idx
+    at = u.rfind("@", start, end)
+    if at != -1:
+        u = f"{u[:start]}***{u[at:]}"
+    return u[:_URL_PREVIEW_CHARS]
+
+
 def validate_url(url: str) -> str:
-    """http(s) URL with a host, no userinfo, ≤ 8192 chars → stripped URL."""
-    u = (url or "").strip()
+    """http(s) URL with a host, no userinfo, valid port, ≤ 8192 chars → stripped URL."""
+    if url is None or url == "":
+        raise ValidationError("URL must not be empty.")
+    if not isinstance(url, str):
+        raise ValidationError("URL must be a string.")
+    u = url.strip()
     if not u:
         raise ValidationError("URL must not be empty.")
-    preview = u[:_URL_PREVIEW_CHARS]
     if len(u) > MAX_URL_CHARS:
         raise ValidationError(f"URL is longer than {MAX_URL_CHARS} characters.")
+    preview = _safe_url_preview(u)
     if any(c.isspace() or not c.isprintable() for c in u):
         raise ValidationError(f"URL must not contain whitespace or control characters: {preview!r}.")
     try:
         parts = urlsplit(u)
         host = parts.hostname
+        _ = parts.port
         has_userinfo = parts.username is not None or parts.password is not None
-    except ValueError as exc:  # e.g. unterminated IPv6 literal
+    except ValueError as exc:  # e.g. unterminated IPv6 literal, invalid/out-of-range port
         raise ValidationError(f"URL is malformed: {preview!r}.") from exc
+    if has_userinfo:
+        raise ValidationError("URL must not contain a username or password.")
     if parts.scheme.lower() not in ("http", "https"):
         raise ValidationError(f"Only http/https URLs can be fetched, got {preview!r}.")
     if not host:
         raise ValidationError(f"URL has no host: {preview!r}.")
-    if has_userinfo:
-        raise ValidationError("URL must not contain a username or password.")
     return u
 
 
 def validate_base_url(base_url: str) -> str:
     """API endpoint that receives the Bearer key: https (plain http only for loopback), a host, no userinfo,
-    no whitespace → URL without trailing slash. Messages never echo the URL (it may embed credentials)."""
-    u = (base_url or "").strip().rstrip("/")
+    valid port, no query/fragment, no whitespace → URL without trailing slash. Messages never echo the URL."""
+    if not isinstance(base_url, str):
+        raise ValidationError("base_url must be an https:// URL with a host.")
+    u = base_url.strip().rstrip("/")
     try:
         parts = urlsplit(u)
         host = (parts.hostname or "").lower()
+        _ = parts.port
         has_userinfo = parts.username is not None or parts.password is not None
     except ValueError as exc:
         raise ValidationError("base_url is not a valid URL.") from exc
     scheme = parts.scheme.lower()
     if not host or scheme not in ("https", "http") or any(c.isspace() or not c.isprintable() for c in u):
         raise ValidationError("base_url must be an https:// URL with a host.")
+    if has_userinfo:
+        raise ValidationError("base_url must not contain a username or password.")
+    if parts.query or parts.fragment:
+        raise ValidationError("base_url must not contain a query string or fragment.")
     if scheme == "http" and host not in _LOOPBACK_HOSTS:
         raise ValidationError(
             "base_url must use https:// (plain http is only allowed for localhost); it carries the API key."
         )
-    if has_userinfo:
-        raise ValidationError("base_url must not contain a username or password.")
     return u

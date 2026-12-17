@@ -130,12 +130,18 @@ class TestRetryAfter:
             ({"Retry-After": "1.5"}, 1.5),
             ({"Retry-After": "abc"}, None),
             ({"Retry-After": "-1"}, None),
+            ({"Retry-After": "inf"}, None),
+            ({"Retry-After": "nan"}, None),
             ({"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}, None),
             ({}, None),
         ],
     )
     def test_parse_retry_after(self, headers, expected):
         assert parse_retry_after(httpx.Headers(headers)) == expected
+
+    def test_parse_retry_after_plain_mapping_case_insensitive(self):
+        assert parse_retry_after({"Retry-After": "2.5"}) == 2.5
+        assert parse_retry_after({"X-Other": "1"}) is None
 
     def test_rate_limit_error_carries_retry_after(self):
         err = _err(429, '{"error": {"message": "slow down"}}', {"Retry-After": "3"})

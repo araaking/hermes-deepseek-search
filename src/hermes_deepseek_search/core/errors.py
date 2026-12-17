@@ -7,6 +7,7 @@ as ``{"success": False, "error": str(exc)}``.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -129,15 +130,20 @@ _STATUS_MAP: dict[int, type[DeepSeekAPIError]] = {
 
 
 def parse_retry_after(headers: Mapping[str, str]) -> float | None:
-    """Numeric ``Retry-After`` seconds, or None (HTTP-date form and negatives are ignored)."""
+    """Numeric ``Retry-After`` seconds, or None (HTTP-date form, non-finite, and negatives are ignored)."""
     raw = headers.get("retry-after")
+    if raw is None:
+        for key, val in headers.items():
+            if key.lower() == "retry-after":
+                raw = val
+                break
     if raw is None:
         return None
     try:
         value = float(raw)
     except ValueError:
         return None
-    return value if value >= 0 else None
+    return value if math.isfinite(value) and value >= 0 else None
 
 
 def _server_message(body: str) -> tuple[str, str | None]:

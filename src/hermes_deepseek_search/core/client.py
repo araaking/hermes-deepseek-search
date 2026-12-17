@@ -8,7 +8,9 @@ event loop that opened it, so do not share one instance across loops.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import math
 import os
 import random
 from collections.abc import Awaitable, Callable
@@ -22,6 +24,7 @@ from hermes_deepseek_search.core.errors import (
     MissingApiKeyError,
     NetworkError,
     ResponseParseError,
+    ValidationError,
     error_from_response,
 )
 from hermes_deepseek_search.core.models import FetchResult, SearchResponse, SearchResult
@@ -43,6 +46,9 @@ _FETCH_PATH = "/v1/tools/fetch"
 _SEARCH_LABEL = "DeepSeek Search"
 _FETCH_LABEL = "DeepSeek Fetch"
 _MAX_RETRY_AFTER = 30.0
+_MAX_BACKOFF_EXP = 62
+_DEFAULT_MAX_RESPONSE_BYTES = 20 * 1024 * 1024
+_MAX_ERROR_BODY_BYTES = 64 * 1024
 
 
 def backoff_delay(
@@ -56,9 +62,54 @@ def backoff_delay(
     """Seconds to wait before retry ``attempt`` (0-based): a server ``Retry-After`` wins (capped at 30s),
     else equal-jitter exponential backoff — half fixed, half random — so 429s never re-fire at ~0s."""
     if retry_after is not None:
-        return min(retry_after, _MAX_RETRY_AFTER)
-    ceiling = min(cap, base * (2**attempt))
+        return min(max(0.0, retry_after), _MAX_RETRY_AFTER)
+    ceiling = min(cap, base * (2 ** min(max(0, attempt), _MAX_BACKOFF_EXP)))
     return ceiling / 2 + rand() * ceiling / 2
+
+
+def _validate_api_key(api_key: str) -> str:
+    if api_key is None or (isinstance(api_key, str) and not api_key.strip()):
+        raise MissingApiKeyError(f"{API_KEY_ENV} is not set.")
+    if not isinstance(api_key, str):
+        raise ValidationError(f"{API_KEY_ENV} must be a string.")
+    stripped = api_key.strip()
+    if not stripped.isascii() or any(c.isspace() or not c.isprintable() for c in stripped):
+        raise ValidationError(f"{API_KEY_ENV} contains invalid characters.")
+    return stripped
+
+
+def _validate_float(value: float, *, name: str, positive: bool) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValidationError(f"{name} must be a finite number.")
+    if (value <= 0) if positive else (value < 0):
+        raise ValidationError(f"{name} must be {'greater than 0' if positive else 'non-negative'}.")
+    return float(value)
+
+
+def _validate_int(value: int, *, name: str, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValidationError(f"{name} must be an integer >= {minimum}.")
+    return value
+
+
+async def _read_limited(resp: httpx.Response, limit: int, *, label: str, truncate: bool = False) -> bytes:
+    if not truncate and (cl := resp.headers.get("content-length")) is not None:
+        try:
+            content_length = int(cl)
+        except ValueError:
+            content_length = None
+        if content_length is not None and content_length > limit:
+            raise ResponseParseError(f"{label} response exceeded {limit} bytes.")
+    buf = bytearray()
+    async for chunk in resp.aiter_bytes():
+        remaining = limit - len(buf)
+        if len(chunk) > remaining:
+            if truncate:
+                buf.extend(chunk[:remaining])
+                break
+            raise ResponseParseError(f"{label} response exceeded {limit} bytes.")
+        buf.extend(chunk)
+    return bytes(buf)
 
 
 class DeepSeekClient:
@@ -74,18 +125,18 @@ class DeepSeekClient:
         max_retries: int = 2,
         backoff_base: float = 0.5,
         backoff_cap: float = 8.0,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
         transport: httpx.AsyncBaseTransport | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        if not api_key or not api_key.strip():
-            raise MissingApiKeyError(f"{API_KEY_ENV} is not set.")
-        self._api_key = api_key.strip()
+        self._api_key = _validate_api_key(api_key)
         self._base_url = validate_base_url(base_url)
-        self._search_timeout = search_timeout
-        self._fetch_timeout = fetch_timeout
-        self._max_retries = max(0, max_retries)
-        self._backoff_base = backoff_base
-        self._backoff_cap = backoff_cap
+        self._search_timeout = _validate_float(search_timeout, name="search_timeout", positive=True)
+        self._fetch_timeout = _validate_float(fetch_timeout, name="fetch_timeout", positive=True)
+        self._max_retries = _validate_int(max_retries, name="max_retries", minimum=0)
+        self._backoff_base = _validate_float(backoff_base, name="backoff_base", positive=False)
+        self._backoff_cap = _validate_float(backoff_cap, name="backoff_cap", positive=False)
+        self._max_response_bytes = _validate_int(max_response_bytes, name="max_response_bytes", minimum=1)
         self._transport = transport
         self._sleep = sleep
         self._http: httpx.AsyncClient | None = None
@@ -107,9 +158,10 @@ class DeepSeekClient:
     async def aclose(self) -> None:
         """Close the HTTP client. Terminal: later requests raise instead of silently reopening a connection."""
         self._closed = True
-        if self._http is not None:
-            await self._http.aclose()
-            self._http = None
+        http = self._http
+        self._http = None
+        if http is not None:
+            await http.aclose()
 
     def _client(self) -> httpx.AsyncClient:
         if self._closed:
@@ -142,12 +194,21 @@ class DeepSeekClient:
         if (loc := validate_localization(localization)) is not None:
             payload["localization"] = loc
         data = await self._post(_SEARCH_PATH, payload, label=_SEARCH_LABEL, request_timeout=self._search_timeout)
-        raw = data.get("results") if isinstance(data, dict) else None
-        if raw is None:
+        if isinstance(data, dict):
+            raw = data.get("results")
+            if raw is None:
+                raw = []
+        elif data == []:
             raw = []
+        else:
+            raw = None
         if not isinstance(raw, list):
             raise ResponseParseError(f"{_SEARCH_LABEL} response has no 'results' list.")
-        results = [SearchResult.from_api(item) for item in raw if isinstance(item, dict) and item.get("url")]
+        results = [
+            SearchResult.from_api(item)
+            for item in raw
+            if isinstance(item, dict) and isinstance(url := item.get("url"), str) and url.strip()
+        ]
         logger.debug(
             "DeepSeek Search '%s': %d results (from %d raw, count %d%s)",
             q,
@@ -163,7 +224,13 @@ class DeepSeekClient:
         data = await self._post(_FETCH_PATH, {"url": u}, label=_FETCH_LABEL, request_timeout=self._fetch_timeout)
         if not isinstance(data, dict):
             raise ResponseParseError(f"{_FETCH_LABEL} response is not a JSON object.")
-        page = FetchResult(url=u, title=str(data.get("title") or ""), content=str(data.get("content") or ""))
+        raw_title = data.get("title")
+        raw_content = data.get("content")
+        if raw_title is not None and not isinstance(raw_title, str):
+            raise ResponseParseError(f"{_FETCH_LABEL} response 'title' must be a string.")
+        if raw_content is not None and not isinstance(raw_content, str):
+            raise ResponseParseError(f"{_FETCH_LABEL} response 'content' must be a string.")
+        page = FetchResult(url=u, title=raw_title or "", content=raw_content or "")
         logger.debug("DeepSeek Fetch '%s': %d chars", u, len(page.content))
         return page
 
@@ -172,19 +239,23 @@ class DeepSeekClient:
         while True:
             err: DeepSeekError
             try:
-                resp = await self._client().post(path, json=payload, timeout=request_timeout)
+                async with self._client().stream("POST", path, json=payload, timeout=request_timeout) as resp:
+                    if resp.status_code == 200:
+                        raw = await _read_limited(resp, self._max_response_bytes, label=label)
+                        try:
+                            return json.loads(raw)
+                        except (ValueError, UnicodeDecodeError) as exc:
+                            raise ResponseParseError(f"Could not parse {label} response as JSON") from exc
+                    raw_err = await _read_limited(resp, _MAX_ERROR_BODY_BYTES, label=label, truncate=True)
+                    body = raw_err.decode(resp.encoding or "utf-8", errors="replace")
+                    err = error_from_response(resp.status_code, body, resp.headers, label=label)
             except httpx.DecodingError as exc:  # a RequestError, not a TransportError: retrying will not help
                 raise ResponseParseError(f"Could not decode {label} response: {exc}") from exc
             except httpx.TransportError as exc:
                 err = NetworkError(f"Could not reach {label}: {exc}")
                 err.__cause__ = exc
-            else:
-                if resp.status_code == 200:
-                    try:
-                        return resp.json()
-                    except ValueError as exc:
-                        raise ResponseParseError(f"Could not parse {label} response as JSON") from exc
-                err = error_from_response(resp.status_code, resp.text, resp.headers, label=label)
+            except httpx.HTTPError as exc:
+                raise ResponseParseError(f"Unexpected {label} HTTP error: {exc}") from exc
             if not err.retryable or attempt >= self._max_retries:
                 if err.retryable:
                     logger.warning("%s giving up after %d attempt(s): %s", label, attempt + 1, err)
