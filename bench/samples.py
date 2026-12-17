@@ -34,18 +34,29 @@ def path_for(name_or_path: str) -> Path:
 
 
 def load(path: Path) -> list[SampleRow]:
+    rows: list[SampleRow] = []
+    seen_ids: set[str] = set()
     with open(path, encoding="utf-8", newline="") as fh:
-        return [
-            SampleRow(
-                id=row["id"],
-                topic=row.get("topic") or "",
-                answer_type=row.get("answer_type") or "",
-                question=row["question"],
-                answer=row.get("answer") or "",
-                expected_urls=tuple(u for u in (row.get("expected_urls") or "").split(_URL_SEP) if u.strip()),
+        for row in csv.DictReader(fh):
+            ident = (row["id"] or "").strip()
+            if not ident:
+                raise ValueError("sample row has an empty id")
+            if ident in seen_ids:
+                raise ValueError(f"duplicate sample id: {ident!r}")
+            seen_ids.add(ident)
+            rows.append(
+                SampleRow(
+                    id=ident,
+                    topic=row.get("topic") or "",
+                    answer_type=row.get("answer_type") or "",
+                    question=row["question"],
+                    answer=row.get("answer") or "",
+                    expected_urls=tuple(
+                        u.strip() for u in (row.get("expected_urls") or "").split(_URL_SEP) if u.strip()
+                    ),
+                )
             )
-            for row in csv.DictReader(fh)
-        ]
+    return rows
 
 
 def write(path: Path, rows: list[SampleRow]) -> None:

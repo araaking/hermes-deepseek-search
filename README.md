@@ -76,7 +76,7 @@ hermes web-deepseek smoke --current-home   # checks your real configuration
 ```
 
 ```
-Hermes Agent 0.22.2 · hermes-deepseek-search 0.2.0 · isolated home (keyless rescue off)
+Hermes Agent 0.22.2 · hermes-deepseek-search 0.3.0 · isolated home (keyless rescue off)
 [PASS] plugin registered — deepseek via plugin discovery
 [PASS] missing-key error path (search) — DEEPSEEK_API_KEY is not set
 [PASS] missing-key error path (extract) — DEEPSEEK_API_KEY is not set
@@ -232,7 +232,8 @@ src/hermes_deepseek_search/
 ├── hermes/    # Hermes adapter: provider, settings, result envelopes, CLI command, register() entry point
 ├── mcp_server.py  # stdio MCP server (deepseek_search / deepseek_fetch), needs the [mcp] extra
 └── smoke.py   # end-to-end check against a real Hermes install
-tests/         # core, adapter (with a stubbed Hermes ABC) and smoke evaluators
+bench/         # SimpleQA accuracy benchmark runner, sample datasets, scoring and offline rerank variants
+tests/         # core, adapter (with a stubbed Hermes ABC), MCP server, smoke evaluators and bench tests
 ```
 
 ## Disclaimer

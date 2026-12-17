@@ -56,23 +56,32 @@ def result_tokens(result: Mapping[str, Any]) -> frozenset[str]:
 
 
 def _authority(result: Mapping[str, Any]) -> float:
+    raw = result.get("authority", -1)
+    if isinstance(raw, bool):
+        return 0.0
     try:
-        return max(int(result.get("authority", -1)), 0) / 4
-    except (TypeError, ValueError):
+        return min(max(int(raw), 0), 4) / 4
+    except (TypeError, ValueError, OverflowError):
         return 0.0
 
 
-def _rerank(
-    terms: frozenset[str],
-    tokens: Sequence[frozenset[str]],
+def _row_features(terms: frozenset[str], results: Sequence[Mapping[str, Any]]) -> tuple[list[float], list[float]]:
+    denom = max(1, len(terms))
+    overlaps = [len(terms & result_tokens(r)) / denom for r in results]
+    authorities = [_authority(r) for r in results]
+    return overlaps, authorities
+
+
+def _rerank_with_features(
+    overlaps: Sequence[float],
+    authorities: Sequence[float],
     results: Sequence[Mapping[str, Any]],
     variant: Variant,
 ) -> list[Mapping[str, Any]]:
     def key(index: int) -> float:
-        overlap = len(terms & tokens[index]) / max(1, len(terms))
         return (
-            variant.w_overlap * overlap
-            + variant.w_authority * _authority(results[index])
+            variant.w_overlap * overlaps[index]
+            + variant.w_authority * authorities[index]
             + variant.w_order / (index + 1)
         )
 
@@ -82,29 +91,41 @@ def _rerank(
 
 def rerank(question: str, results: Sequence[Mapping[str, Any]], variant: Variant) -> list[Mapping[str, Any]]:
     """The first ``variant.top_k`` results, reordered by the variant's weighted score."""
-    return _rerank(query_terms(question), [result_tokens(r) for r in results], results, variant)
+    overlaps, authorities = _row_features(query_terms(question), results)
+    return _rerank_with_features(overlaps, authorities, results, variant)
 
 
 def evaluate(run: Mapping[str, Any], variants: Sequence[Variant]) -> dict[Variant | None, dict[str, int | None]]:
-    """``{variant: {row id: rank}}``; the ``None`` key is DeepSeek's own order over all stored results."""
-    prepared = [
-        (row, query_terms(str(row.get("question") or "")), [result_tokens(r) for r in row.get("results") or []])
-        for row in run["rows"]
-    ]
+    """``{variant: {row id: rank}}``; the ``None`` key is DeepSeek's own order over all filtered results."""
+    prepared: list[tuple[str, Mapping[str, Any], list[Mapping[str, Any]], list[float], list[float]]] = []
+    seen_ids: set[str] = set()
+    for row in run["rows"]:
+        rid = score.row_id(row)
+        if rid in seen_ids:
+            raise ValueError(f"duplicate row id: {rid!r}")
+        seen_ids.add(rid)
+        has_expected = any(str(u).strip() for u in (row.get("expected_urls") or ()))
+        # Strip SimpleQA dataset mirrors before top_k slicing so variants and reference share one pool.
+        pool = score.filter_results(row.get("results") or (), exclude=not has_expected)
+        overlaps, authorities = _row_features(query_terms(str(row.get("question") or "")), pool)
+        prepared.append((rid, row, pool, overlaps, authorities))
+
     out: dict[Variant | None, dict[str, int | None]] = {
-        None: {row["id"]: score.rank_of(row, row.get("results") or []) for row, _, _ in prepared}
+        None: {rid: score.rank_of(row, pool) for rid, row, pool, _, _ in prepared}
     }
     for variant in variants:
         out[variant] = {
-            row["id"]: score.rank_of(row, _rerank(terms, tokens, row.get("results") or [], variant))
-            for row, terms, tokens in prepared
+            rid: score.rank_of(row, _rerank_with_features(overlaps, authorities, pool, variant))
+            for rid, row, pool, overlaps, authorities in prepared
         }
     return out
 
 
 def report(run: Mapping[str, Any], *, best: int = 10, variants: Sequence[Variant] | None = None) -> str:
+    if best < 1:
+        raise ValueError("best must be at least 1")
     ranks = evaluate(run, grid() if variants is None else variants)
-    ids = [row["id"] for row in run["rows"]]
+    ids = [score.row_id(row) for row in run["rows"]]
     n = len(ids) or 1
     reference = [score.hit(ranks[None][i], 1) for i in ids]
 
@@ -134,12 +155,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("run", type=Path, help="run JSON written by bench.run (count=50 recommended)")
     parser.add_argument("--best", type=int, default=10, help="how many variants to show")
     args = parser.parse_args(argv)
+    if args.best < 1:
+        parser.error("--best must be at least 1")
     try:
         run = score.load_run(args.run)
+        text = report(run, best=args.best)
     except (OSError, ValueError) as exc:
         print(f"Cannot read run: {exc}", file=sys.stderr)
         return 2
-    print(report(run, best=args.best))
+    print(text)
     return 0
 
 

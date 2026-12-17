@@ -37,7 +37,7 @@ then `~/.hermes/.env`) and never prints it. Live checks cost about 3 successful 
 requests are not billed.
 
 ```
-Hermes Agent 0.22.2 · hermes-deepseek-search 0.2.0 · isolated home (keyless rescue off)
+Hermes Agent 0.22.2 · hermes-deepseek-search 0.3.0 · isolated home (keyless rescue off)
 [PASS] plugin registered — deepseek via plugin discovery
 [PASS] missing-key error path (search) — DEEPSEEK_API_KEY is not set
 [PASS] missing-key error path (extract) — DEEPSEEK_API_KEY is not set

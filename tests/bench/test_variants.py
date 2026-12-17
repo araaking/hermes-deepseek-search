@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from bench import variants
 from bench.variants import Variant
 
@@ -51,6 +53,12 @@ def test_authority_and_order_prior():
     assert variants.rerank("zzz", tied, Variant(10, w_overlap=0.0, w_order=1.0))[0]["title"] == "A"
 
 
+def test_authority_bool_overflow_and_clamp():
+    tied = [_r("A", authority=True), _r("B", authority=float("inf")), _r("C", authority=9)]
+    ordered = variants.rerank("zzz", tied, Variant(10, w_overlap=0.0, w_authority=1.0))
+    assert [r["title"] for r in ordered] == ["C", "A", "B"]
+
+
 def test_grid():
     grid = variants.grid()
     assert len(grid) == len(variants.TOP_KS) * len(variants.W_AUTHORITY) * len(variants.W_ORDER)
@@ -63,6 +71,39 @@ def test_evaluate_reference_uses_all_results():
     ranks = variants.evaluate(run, [Variant(10)])
     assert ranks[None] == {"1": 13}
     assert ranks[Variant(10)] == {"1": None}  # outside the reranked top 10
+
+
+def test_evaluate_excluded_url_symmetry():
+    excluded = {"title": "SimpleQA", "url": "https://huggingface.co/datasets/x", "summary": "x", "snippet": ""}
+    results = [excluded] + [_r(f"Miss {i}") for i in range(9)] + [_r("Hit", summary="Riverside")]
+    run = _run([{"id": "1", "question": QUESTION, "answer": "Riverside", "results": results}])
+    identity = Variant(10, w_overlap=0.0, w_order=1.0)
+    ranks = variants.evaluate(run, [identity])
+    assert ranks[None] == {"1": 10}
+    assert ranks[identity] == {"1": 10}
+
+
+def test_evaluate_expected_urls_keeps_excluded_host():
+    res = [{"title": "HF", "url": "https://huggingface.co/datasets/x", "summary": "", "snippet": ""}]
+    row = {
+        "id": "1",
+        "question": QUESTION,
+        "answer": "",
+        "expected_urls": ["huggingface.co/datasets/x"],
+        "results": res,
+    }
+    ranks = variants.evaluate(_run([row]), [Variant(10)])
+    assert ranks[None] == {"1": 1}
+    assert ranks[Variant(10)] == {"1": 1}
+
+
+def test_evaluate_and_report_validation():
+    row = {"id": "1", "question": QUESTION, "answer": "x", "results": []}
+    dup = _run([row, dict(row)])
+    with pytest.raises(ValueError, match="duplicate row id"):
+        variants.evaluate(dup, [Variant(10)])
+    with pytest.raises(ValueError, match="at least 1"):
+        variants.report(_run([]), best=0)
 
 
 def test_report_layout():
@@ -84,3 +125,9 @@ def test_cli(tmp_path, capsys):
     assert "of 64 variants" in capsys.readouterr().out
     assert variants.main([str(tmp_path / "missing.json")]) == 2
     assert "Cannot read run" in capsys.readouterr().err
+    bad = tmp_path / "bad.json"
+    bad.write_text('{"rows": "not-a-list"}', encoding="utf-8")
+    assert variants.main([str(bad)]) == 2
+    assert "Cannot read run" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        variants.main([str(path), "--best", "0"])

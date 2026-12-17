@@ -39,8 +39,26 @@ class TestSampleFiles:
 
     def test_load_without_optional_columns(self, tmp_path):
         path = tmp_path / "local.csv"
-        path.write_text("id,question,expected_urls\nl1,sozo jakarta,https://sozo.id\n", encoding="utf-8")
-        assert samples.load(path) == [SampleRow("l1", "", "", "sozo jakarta", "", ("https://sozo.id",))]
+        path.write_text(
+            "id,question,expected_urls\nl1,sozo jakarta, https://sozo.id | https://sozo.id/2 \n",
+            encoding="utf-8",
+        )
+        assert samples.load(path) == [
+            SampleRow("l1", "", "", "sozo jakarta", "", ("https://sozo.id", "https://sozo.id/2"))
+        ]
+
+    @pytest.mark.parametrize(
+        ("body", "match"),
+        [
+            ("id,question\n ,q1\n", "empty id"),
+            ("id,question\na1,q1\na1,q2\n", "duplicate sample id"),
+        ],
+    )
+    def test_load_rejects_bad_ids(self, tmp_path, body, match):
+        path = tmp_path / "bad.csv"
+        path.write_text(body, encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            samples.load(path)
 
     def test_path_for(self, tmp_path):
         assert samples.path_for("dev") == samples.DATA_DIR / "simpleqa_dev200.csv"
@@ -64,6 +82,17 @@ class TestDraw:
         with pytest.raises(ValueError, match="overlap"):
             make_samples.draw(rows, dev_size=2, test_size=2, long_size=0)
 
+    def test_draw_validation(self):
+        with pytest.raises(ValueError, match="non-negative"):
+            make_samples.draw(_toy(10), dev_size=-1, test_size=0, long_size=0)
+        with pytest.raises(ValueError, match="need at least 10"):
+            make_samples.draw(_toy(5), dev_size=5, test_size=5, long_size=0)
+        with pytest.raises(ValueError, match="long source rows"):
+            make_samples.draw(_toy(10), dev_size=5, test_size=5, long_size=1)
+        bad_meta = [{"metadata": "['not', 'dict']", "problem": "Q?", "answer": "A"}]
+        with pytest.raises(ValueError, match="metadata must be a dict"):
+            make_samples.draw(bad_meta, dev_size=1, test_size=0, long_size=0)
+
 
 class TestCommittedData:
     def test_sets(self):
@@ -82,10 +111,21 @@ class TestCli:
         with open(source, "w", encoding="utf-8", newline="") as fh:
             writer = csv.DictWriter(fh, fieldnames=["metadata", "problem", "answer"])
             writer.writeheader()
-            writer.writerows(_toy(30))
+            writer.writerows(_toy(900))
         assert make_samples.main(["--source", str(source), "--out", str(tmp_path / "out")]) == 0
-        assert "dev     30 questions" in capsys.readouterr().out
-        assert len(samples.load(tmp_path / "out" / "simpleqa_dev200.csv")) == 30
+        out = capsys.readouterr().out
+        assert "dev    200 questions" in out
+        assert len(samples.load(tmp_path / "out" / "simpleqa_dev200.csv")) == 200
+        assert len(samples.load(tmp_path / "out" / "simpleqa_test300.csv")) == 300
+        assert len(samples.load(tmp_path / "out" / "simpleqa_long100.csv")) == 100
+
+    def test_cli_rejects_invalid_source(self, tmp_path, capsys):
+        assert make_samples.main(["--source", "http://example.com/simple_qa.csv", "--out", str(tmp_path)]) == 2
+        assert "https://" in capsys.readouterr().err
+
+    def test_read_source_rejects_insecure_scheme(self):
+        with pytest.raises(ValueError, match="https://"):
+            make_samples.read_source("http://example.com/simple_qa.csv")
 
     def test_url_source(self, monkeypatch):
         body = io.StringIO()

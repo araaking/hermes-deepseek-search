@@ -1,8 +1,8 @@
 """Run a benchmark set against the live DeepSeek Search API through the project's own core client.
 
-Each question is searched once with ``count=50`` (the same price as ``count=10``) and every result field is kept, so
-rerank and "fetch N" variants can be scored offline afterwards (``bench.variants``). The API key is read from the
-``DEEPSEEK_API_KEY`` environment variable only, for example::
+Each question is searched once with ``count=50`` (the same price as ``count=10``) and all 8 scoring/metadata result
+fields are kept (dropping only ``content`` and ``site_icon``), so rerank and "fetch N" variants can be scored offline
+afterwards (``bench.variants``). The API key is read from ``DEEPSEEK_API_KEY`` only, for example::
 
     uv run --env-file ~/.hermes/.env python -m bench.run --set dev --label baseline
 
@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import csv
 import json
 import os
 import re
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict
@@ -42,6 +44,22 @@ def _result(result: SearchResult) -> dict[str, Any]:
     return data
 
 
+def _base_record(row: SampleRow) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "question": row.question,
+        "answer": row.answer,
+        "topic": row.topic,
+        "answer_type": row.answer_type,
+        "expected_urls": list(row.expected_urls),
+        "query_sent": None,
+        "query_truncated": False,
+        "latency": None,
+        "error": None,
+        "results": [],
+    }
+
+
 async def run_set(
     rows: Sequence[SampleRow],
     client_factory: Callable[[], DeepSeekClient],
@@ -52,27 +70,16 @@ async def run_set(
 ) -> list[dict[str, Any]]:
     """Search every row; ``out`` (pre-sized) receives records as they finish, so an interrupted run keeps them."""
     out = out if out is not None else [None] * len(rows)
+    if not rows:
+        return []
     semaphore = asyncio.Semaphore(concurrency)
 
-    async def one(index: int, row: SampleRow) -> None:
-        record: dict[str, Any] = {
-            "id": row.id,
-            "question": row.question,
-            "answer": row.answer,
-            "topic": row.topic,
-            "answer_type": row.answer_type,
-            "expected_urls": list(row.expected_urls),
-            "query_sent": None,
-            "query_truncated": False,
-            "latency": None,
-            "error": None,
-            "results": [],
-        }
+    async def one(client: DeepSeekClient, index: int, row: SampleRow) -> None:
+        record = _base_record(row)
         async with semaphore:
             started = time.perf_counter()
             try:
-                async with client_factory() as client:
-                    resp = await client.search(row.question, count=count)
+                resp = await client.search(row.question, count=count)
             except Exception as exc:  # recorded per question; the run goes on
                 record["error"] = str(exc) or type(exc).__name__
             else:
@@ -82,18 +89,41 @@ async def run_set(
             record["latency"] = round(time.perf_counter() - started, 3)
         out[index] = record
 
-    await asyncio.gather(*(one(i, row) for i, row in enumerate(rows)))
+    try:
+        client = client_factory()
+    except Exception as exc:
+        err = str(exc) or type(exc).__name__
+        for index, row in enumerate(rows):
+            record = _base_record(row)
+            record["error"] = err
+            out[index] = record
+        return [r for r in out if r is not None]
+
+    async with client:
+        await asyncio.gather(*(one(client, i, row) for i, row in enumerate(rows)))
     return [r for r in out if r is not None]
 
 
+def _slug(value: str, fallback: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-.") or fallback
+
+
 def run_path(out_dir: Path, set_name: str, label: str, now: datetime) -> Path:
-    safe_label = re.sub(r"[^A-Za-z0-9._-]+", "-", label).strip("-") or "run"
-    return out_dir / f"{now:%Y-%m-%d}-{set_name}-{safe_label}.json"
+    return out_dir / f"{now:%Y-%m-%d}-{_slug(set_name, 'set')}-{_slug(label, 'run')}.json"
 
 
 def write_run(path: Path, run: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(run, ensure_ascii=False), encoding="utf-8")
+    payload = json.dumps(run, ensure_ascii=False)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -108,15 +138,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--force", action="store_true", help="overwrite an existing run file")
     parser.add_argument("--dry-run", action="store_true", help="show what would be sent and the cost, then stop")
     args = parser.parse_args(argv)
-    if not 1 <= args.count <= DEFAULT_COUNT or args.concurrency < 1:
-        parser.error("--count must be 1-50 and --concurrency at least 1")
+    if not 1 <= args.count <= DEFAULT_COUNT or args.concurrency < 1 or (args.limit is not None and args.limit < 1):
+        parser.error("--count must be 1-50, --concurrency at least 1, and --limit at least 1")
 
     try:
         rows = samples.load(samples.path_for(args.set))
-    except (OSError, KeyError) as exc:
+    except (OSError, KeyError, ValueError, csv.Error) as exc:
         print(f"Cannot read sample set {args.set!r}: {exc}", file=sys.stderr)
         return 2
-    rows = rows[: args.limit] if args.limit else rows
+    rows = rows[: args.limit] if args.limit is not None else rows
     set_name = args.set if args.set in samples.SETS else samples.path_for(args.set).stem
     print(f"{set_name}: {len(rows)} requests, at most ${len(rows) * score.PRICE_PER_REQUEST:.4f} (count={args.count})")
     if args.dry_run:

@@ -9,7 +9,9 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 from datetime import UTC, datetime
 
 import httpx
@@ -81,11 +83,82 @@ class TestRunSet:
         await bench_run.run_set(_ROWS, lambda: make_client(_ok({"results": []})), out=out)
         assert [r["id"] for r in out] == ["dev-000", "dev-001"]
 
+    async def test_empty_rows_does_not_open_client(self):
+        called = False
+
+        def factory() -> DeepSeekClient:
+            nonlocal called
+            called = True
+            raise AssertionError("should not be called")
+
+        assert await bench_run.run_set([], factory) == []
+        assert not called
+
+    async def test_shares_single_client_across_rows(self, make_client, recorder):
+        created = 0
+
+        def factory() -> DeepSeekClient:
+            nonlocal created
+            created += 1
+            return make_client(_ok({"results": [_ITEM]}))
+
+        records = await bench_run.run_set(_ROWS, factory)
+        assert len(records) == 2
+        assert created == 1
+        assert len(recorder.requests) == 2
+
+    async def test_partial_cancellation_keeps_completed_rows(self):
+        first_done = asyncio.Event()
+        second_started = asyncio.Event()
+
+        class PartialTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content)
+                if "Vikram" in body["query"]:
+                    first_done.set()
+                    return _ok({"results": [_ITEM]})
+                second_started.set()
+                await asyncio.sleep(10)
+                return _ok({"results": []})
+
+        out = [None, None]
+        task = asyncio.create_task(
+            bench_run.run_set(
+                _ROWS,
+                lambda: DeepSeekClient("sk-test", transport=PartialTransport()),
+                concurrency=2,
+                out=out,
+            )
+        )
+        await first_done.wait()
+        await second_started.wait()
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert out[0] is not None and out[0]["id"] == "dev-000"
+        assert out[1] is None
+
 
 def test_run_path(tmp_path):
     now = datetime(2026, 10, 21, tzinfo=UTC)
     assert bench_run.run_path(tmp_path, "dev", "rerank v1/try", now).name == "2026-10-21-dev-rerank-v1-try.json"
     assert bench_run.run_path(tmp_path, "dev", "///", now).name == "2026-10-21-dev-run.json"
+    assert bench_run.run_path(tmp_path, "my set (v1)", "..", now).name == "2026-10-21-my-set-v1-run.json"
+
+
+def test_write_run_atomic_cleans_up_on_error(tmp_path, monkeypatch):
+    target = tmp_path / "run.json"
+    target.write_text('{"old": true}', encoding="utf-8")
+
+    def boom(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", boom)
+    with pytest.raises(OSError, match="disk full"):
+        bench_run.write_run(target, {"new": True})
+    assert target.read_text(encoding="utf-8") == '{"old": true}'
+    assert list(tmp_path.iterdir()) == [target]
 
 
 class TestMain:
@@ -104,9 +177,16 @@ class TestMain:
         assert bench_run.main(["--set", str(tmp_path / "missing.csv")]) == 2
         assert "Cannot read sample set" in capsys.readouterr().err
 
-    def test_argument_checks(self):
+    def test_malformed_csv_rejected(self, tmp_path, capsys):
+        bad = tmp_path / "bad.csv"
+        bad.write_bytes(b"\xff\xfe")
+        assert bench_run.main(["--set", str(bad)]) == 2
+        assert "Cannot read sample set" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("flags", [["--count", "51"], ["--concurrency", "0"], ["--limit", "0"], ["--limit", "-1"]])
+    def test_argument_checks(self, flags):
         with pytest.raises(SystemExit):
-            bench_run.main(["--count", "51", "--dry-run"])
+            bench_run.main([*flags, "--dry-run"])
 
     def test_full_run(self, tmp_path, capsys, monkeypatch):
         monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-secret-for-test")

@@ -67,6 +67,9 @@ class TestRanking:
             ("https://huggingface.co/api/resolve-cache/datasets/x", True),
             ("https://www.kaggle.com/datasets/simpleqa", True),
             ("https://github.com/openai/simple-evals/blob/main/x.csv", True),
+            ("https://github.com/openai/simple-evals", True),
+            ("https://github.com/openai/simple-evals-mirror/blob/main/x.csv", False),
+            ("https://raw.githubusercontent.com/openai/simple-evals/main/x.csv", True),
             ("https://github.com/other/repo", False),
             ("https://en.wikipedia.org/wiki/Simple", False),
             ("huggingface.co/datasets/x", True),
@@ -111,6 +114,23 @@ class TestRanking:
         run = _run([_row("1", "answer here", results)])
         assert score.score_run(run) == {"1": 12}
         assert score.score_run(run, top=10) == {"1": None}
+
+    def test_url_hit_empty_targets_and_blank_expected(self):
+        assert score.url_hit(["https://"], [_r(url="https://x.example")]) is None
+        row = _row("1", "match", [_r(summary="match")], expected=("  ",))
+        assert score.rank_of(row, row["results"]) == 1
+
+    @pytest.mark.parametrize(
+        ("rows", "top", "match"),
+        [
+            ([_row("1", "a", [])], 0, "at least 1"),
+            ([_row("  ", "a", [])], None, "empty id"),
+            ([_row("1", "a", []), _row("1", "b", [])], None, "duplicate row id"),
+        ],
+    )
+    def test_score_run_validation(self, rows, top, match):
+        with pytest.raises(ValueError, match=match):
+            score.score_run(_run(rows), top=top)
 
 
 class TestStatistics:
@@ -181,6 +201,13 @@ class TestReports:
         text = score.compare(_run([_row("1", "a", [])]), _run([_row("2", "a", [])]))
         assert "paired questions 0, skipped 2" in text
 
+    def test_compare_surfaces_errors_and_count_mismatch(self):
+        a = _run([_row("1", "a", [], error="HTTP 502")], count=10)
+        b = _run([_row("1", "a", [_r(summary="a")])], count=50)
+        text = score.compare(a, b)
+        assert "errors A 1, B 0" in text
+        assert "count mismatch (10 vs 50)" in text
+
 
 class TestCli:
     def test_score_and_compare(self, tmp_path, capsys):
@@ -193,4 +220,21 @@ class TestCli:
 
     def test_missing_file(self, tmp_path, capsys):
         assert score.main([str(tmp_path / "nope.json")]) == 2
+        assert "Cannot read run" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("payload", ["[]", "{}", '{"rows": ["bad"]}'])
+    def test_invalid_run_json_schema(self, tmp_path, capsys, payload):
+        path = tmp_path / "bad.json"
+        path.write_text(payload, encoding="utf-8")
+        assert score.main([str(path)]) == 2
+        assert "Cannot read run" in capsys.readouterr().err
+
+    def test_invalid_top_flag(self, tmp_path):
+        with pytest.raises(SystemExit):
+            score.main([str(tmp_path / "x.json"), "--top", "0"])
+
+    def test_duplicate_id_in_cli(self, tmp_path, capsys):
+        path = tmp_path / "dup.json"
+        path.write_text(json.dumps(_run([_row("1", "a", []), _row("1", "b", [])])), encoding="utf-8")
+        assert score.main([str(path)]) == 2
         assert "Cannot read run" in capsys.readouterr().err

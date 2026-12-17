@@ -28,9 +28,12 @@ DEV_SIZE, TEST_SIZE, LONG_SIZE = 200, 300, 100
 
 
 def read_source(source: str) -> list[dict[str, str]]:
-    if source.startswith(("http://", "https://")):
+    lower = source.lower()
+    if lower.startswith("https://"):
         with urllib.request.urlopen(source, timeout=60) as resp:
             text = resp.read().decode("utf-8")
+    elif "://" in source:
+        raise ValueError(f"URL source must use https://, got {source!r}")
     else:
         text = Path(source).read_text(encoding="utf-8")
     return list(csv.DictReader(io.StringIO(text)))
@@ -38,6 +41,8 @@ def read_source(source: str) -> list[dict[str, str]]:
 
 def _row(raw: dict[str, str], ident: str) -> SampleRow:
     meta = ast.literal_eval(raw["metadata"])
+    if not isinstance(meta, dict):
+        raise ValueError(f"metadata must be a dict, got {type(meta).__name__}")
     return SampleRow(
         id=ident,
         topic=str(meta.get("topic", "")),
@@ -54,12 +59,18 @@ def draw(
     test_size: int = TEST_SIZE,
     long_size: int = LONG_SIZE,
 ) -> dict[str, list[SampleRow]]:
+    if dev_size < 0 or test_size < 0 or long_size < 0:
+        raise ValueError("sample sizes must be non-negative")
     rows = list(raw_rows)
+    if len(rows) < dev_size + test_size:
+        raise ValueError(f"need at least {dev_size + test_size} source rows, got {len(rows)}")
     random.Random(DEV_SEED).shuffle(rows)
     dev, rest = rows[:dev_size], rows[dev_size:]
     random.Random(TEST_SEED).shuffle(rest)
     test = rest[:test_size]
     long_pool = [r for r in rest[test_size:] if len(r["problem"]) > LONG_CHARS]
+    if len(long_pool) < long_size:
+        raise ValueError(f"need at least {long_size} long source rows, got {len(long_pool)}")
     random.Random(LONG_SEED).shuffle(long_pool)
     sets = {
         "dev": [_row(r, f"dev-{i:03d}") for i, r in enumerate(dev)],
@@ -77,7 +88,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--source", default=SOURCE_URL, help="official SimpleQA CSV (path or URL)")
     parser.add_argument("--out", type=Path, default=DATA_DIR, help="output directory")
     args = parser.parse_args(argv)
-    sets = draw(read_source(args.source))
+    try:
+        sets = draw(read_source(args.source))
+    except (OSError, ValueError, KeyError, SyntaxError, csv.Error) as exc:
+        print(f"Cannot build sample sets from {args.source!r}: {exc}", file=sys.stderr)
+        return 2
     for name, rows in sets.items():
         write(args.out / SETS[name], rows)
         long_n = sum(1 for r in rows if len(r.question) > LONG_CHARS)
