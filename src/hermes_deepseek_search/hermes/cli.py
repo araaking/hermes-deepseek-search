@@ -32,6 +32,8 @@ def smoke_command(smoke_args: list[str]) -> tuple[list[str], dict[str, str]]:
     """Command line and environment for the child process. ``PYTHONPATH`` leads with the directory this package
     was imported from, so the child runs the same copy even when it is not installed (a directory-plugin
     fallback)."""
+    if smoke_args and smoke_args[0] == "--":
+        smoke_args = smoke_args[1:]
     package_root = str(Path(hermes_deepseek_search.__file__).resolve().parent.parent)
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(p for p in (package_root, env.get("PYTHONPATH", "")) if p)

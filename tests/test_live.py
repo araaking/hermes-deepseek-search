@@ -10,7 +10,7 @@ from hermes_deepseek_search.core import DeepSeekClient
 
 pytestmark = [
     pytest.mark.live,
-    pytest.mark.skipif(not os.getenv("DEEPSEEK_API_KEY"), reason="DEEPSEEK_API_KEY not set"),
+    pytest.mark.skipif(not (os.getenv("DEEPSEEK_API_KEY") or "").strip(), reason="DEEPSEEK_API_KEY not set"),
 ]
 
 

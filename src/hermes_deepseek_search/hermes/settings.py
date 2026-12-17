@@ -12,7 +12,24 @@ from hermes_deepseek_search.core.validation import validate_base_url
 
 logger = logging.getLogger(__name__)
 
+_MIN_SCORE = 0.0
+_MAX_SCORE = 3.0
+_MIN_RETRIES = 0
+_MAX_RETRIES = 5
+_MIN_CONCURRENCY = 1
 _MAX_CONCURRENCY = 25  # DeepSeek Fetch account QPS limit
+
+
+def _validate_number(raw: Any, key: str, kind: type, *, lo: float, hi: float) -> Any:
+    try:
+        value = kind(raw)
+    except (TypeError, ValueError, OverflowError) as exc:  # OverflowError: YAML `.inf` → int(float("inf"))
+        raise ValidationError(f"web-deepseek setting {key}={raw!r} is not a valid {kind.__name__}") from exc
+    if isinstance(raw, bool) or (kind is int and isinstance(raw, float) and not raw.is_integer()):
+        raise ValidationError(f"web-deepseek setting {key}={raw!r} is not a valid {kind.__name__}")
+    if not lo <= value <= hi:  # also rejects NaN, which fails every comparison
+        raise ValidationError(f"web-deepseek setting {key}={raw!r} is outside {lo}..{hi}")
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,6 +38,30 @@ class ProviderSettings:
     max_retries: int = 2
     base_url: str = DEFAULT_BASE_URL
     extract_concurrency: int = 5
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "min_rerank_score",
+            _validate_number(self.min_rerank_score, "min_rerank_score", float, lo=_MIN_SCORE, hi=_MAX_SCORE),
+        )
+        object.__setattr__(
+            self,
+            "max_retries",
+            _validate_number(self.max_retries, "max_retries", int, lo=_MIN_RETRIES, hi=_MAX_RETRIES),
+        )
+        object.__setattr__(
+            self,
+            "base_url",
+            validate_base_url(self.base_url if isinstance(self.base_url, str) else ""),
+        )
+        object.__setattr__(
+            self,
+            "extract_concurrency",
+            _validate_number(
+                self.extract_concurrency, "extract_concurrency", int, lo=_MIN_CONCURRENCY, hi=_MAX_CONCURRENCY
+            ),
+        )
 
     @classmethod
     def from_ctx(cls, ctx: Any) -> ProviderSettings:
@@ -31,11 +72,13 @@ class ProviderSettings:
             return cls()
         defaults = cls()
         return cls(
-            min_rerank_score=_coerce(get, "min_rerank_score", defaults.min_rerank_score, float, lo=0.0, hi=3.0),
-            max_retries=_coerce(get, "max_retries", defaults.max_retries, int, lo=0, hi=5),
+            min_rerank_score=_coerce(
+                get, "min_rerank_score", defaults.min_rerank_score, float, lo=_MIN_SCORE, hi=_MAX_SCORE
+            ),
+            max_retries=_coerce(get, "max_retries", defaults.max_retries, int, lo=_MIN_RETRIES, hi=_MAX_RETRIES),
             base_url=_coerce_url(get, defaults.base_url),
             extract_concurrency=_coerce(
-                get, "extract_concurrency", defaults.extract_concurrency, int, lo=1, hi=_MAX_CONCURRENCY
+                get, "extract_concurrency", defaults.extract_concurrency, int, lo=_MIN_CONCURRENCY, hi=_MAX_CONCURRENCY
             ),
         )
 
@@ -43,17 +86,10 @@ class ProviderSettings:
 def _coerce(get: Any, key: str, default: Any, kind: type, *, lo: float, hi: float) -> Any:
     raw = get(key, default)
     try:
-        value = kind(raw)
-    except (TypeError, ValueError, OverflowError):  # OverflowError: YAML `.inf` → int(float("inf"))
-        logger.warning("web-deepseek setting %s=%r is not a valid %s; using %r", key, raw, kind.__name__, default)
+        return _validate_number(raw, key, kind, lo=lo, hi=hi)
+    except ValidationError as exc:
+        logger.warning("%s; using %r", exc, default)
         return default
-    if isinstance(raw, bool) or (kind is int and isinstance(raw, float) and not raw.is_integer()):
-        logger.warning("web-deepseek setting %s=%r is not a valid %s; using %r", key, raw, kind.__name__, default)
-        return default
-    if not lo <= value <= hi:  # also rejects NaN, which fails every comparison
-        logger.warning("web-deepseek setting %s=%r is outside %s..%s; using %r", key, raw, lo, hi, default)
-        return default
-    return value
 
 
 def _coerce_url(get: Any, default: str) -> str:

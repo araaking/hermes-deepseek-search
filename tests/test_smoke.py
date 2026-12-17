@@ -13,8 +13,11 @@ Covers:
 
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
@@ -248,6 +251,77 @@ class TestCli:
         assert smoke.main([]) == 2
         assert "Hermes Agent is not importable" in capsys.readouterr().out
 
+    def test_main_missing_parent_package_exits_2(self, monkeypatch, capsys):
+        monkeypatch.delitem(sys.modules, "tools.web_tools", raising=False)
+        monkeypatch.setitem(sys.modules, "tools", None)
+        assert smoke.main([]) == 2
+        assert "Hermes Agent is not importable" in capsys.readouterr().out
+
+    def test_main_missing_submodule_under_stub_pkg_exits_2(self, monkeypatch, capsys):
+        monkeypatch.delitem(sys.modules, "tools.web_tools", raising=False)
+        pkg = types.ModuleType("tools")
+        pkg.__path__ = []
+        monkeypatch.setitem(sys.modules, "tools", pkg)
+        assert smoke.main([]) == 2
+        assert "Hermes Agent is not importable" in capsys.readouterr().out
+
+    def test_main_uninstalled_tools_exits_2(self, monkeypatch, capsys):
+        monkeypatch.delitem(sys.modules, "tools.web_tools", raising=False)
+        monkeypatch.delitem(sys.modules, "tools", raising=False)
+        monkeypatch.setattr(smoke.importlib.util, "find_spec", lambda name: None)
+        assert smoke.main([]) == 2
+        assert "Hermes Agent is not importable" in capsys.readouterr().out
+
+    def test_main_sets_isolated_hermes_home_before_importing_hermes(self, monkeypatch, tmp_path, capsys):
+        """Regression test: isolated HERMES_HOME must be active before tools/agent modules are first imported."""
+        fake_site = tmp_path / "site"
+        (fake_site / "tools").mkdir(parents=True)
+        (fake_site / "agent").mkdir(parents=True)
+        seen_home_at_import: list[str | None] = []
+        (fake_site / "tools" / "__init__.py").write_text("", encoding="utf-8")
+        (fake_site / "tools" / "web_tools.py").write_text(
+            "import json, os\n"
+            "def web_search_tool(q, limit=5):\n"
+            "    return json.dumps({'success': False, 'error': 'DEEPSEEK_API_KEY is not set'})\n"
+            "async def web_extract_tool(urls):\n"
+            "    return json.dumps({'results': [{'url': urls[0], 'error': 'DEEPSEEK_API_KEY is not set'}]})\n",
+            encoding="utf-8",
+        )
+        (fake_site / "agent" / "__init__.py").write_text("", encoding="utf-8")
+        (fake_site / "agent" / "web_search_provider.py").write_text(
+            "import os\ndef get_provider_env(k):\n    return (os.getenv(k, '') or '').strip()\n",
+            encoding="utf-8",
+        )
+        (fake_site / "agent" / "web_search_registry.py").write_text(
+            "import os\nIMPORTED_HOME = os.environ.get('HERMES_HOME')\ndef get_provider(name):\n    return object()\n",
+            encoding="utf-8",
+        )
+        # Clear any fake stubs installed by tests/hermes/conftest.py
+        for mod in list(sys.modules):
+            if mod == "tools" or mod.startswith("tools.") or mod == "agent" or mod.startswith("agent."):
+                monkeypatch.delitem(sys.modules, mod, raising=False)
+        monkeypatch.syspath_prepend(str(fake_site))
+        monkeypatch.setenv("HERMES_HOME", "/real/hermes/home")
+        monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+        monkeypatch.setattr(smoke, "_resolve_key_from_real_home", lambda: "")
+
+        original_import = __import__
+
+        def tracking_import(name, *a, **kw):
+            mod = original_import(name, *a, **kw)
+            if name == "agent" and hasattr(mod, "web_search_registry"):
+                seen_home_at_import.append(mod.web_search_registry.IMPORTED_HOME)
+            return mod
+
+        monkeypatch.setattr("builtins.__import__", tracking_import)
+        code = smoke.main(["--skip-live"])
+        # Note: invalid-key check runs against mocked web_search_tool returning missing-key, so exit 1 is fine,
+        # what matters is IMPORTED_HOME was the isolated temp dir, NOT /real/hermes/home!
+        assert code in (0, 1)
+        assert seen_home_at_import and seen_home_at_import[0] != "/real/hermes/home"
+        assert "deepseek-smoke-" in str(seen_home_at_import[0])
+        assert smoke.os.environ["HERMES_HOME"] == "/real/hermes/home"
+
 
 class TestPluginDirToMirror:
     @staticmethod
@@ -270,3 +344,217 @@ class TestPluginDirToMirror:
         monkeypatch.setattr(smoke.importlib.metadata, "entry_points", self._entry_points([]))
         monkeypatch.setattr(smoke, "__file__", str(tmp_path / "site-packages" / "hermes_deepseek_search" / "smoke.py"))
         assert smoke.plugin_dir_to_mirror() is None
+
+
+class TestRunnerAndEnv:
+    def test_resolve_key_handles_noise_none_and_errors(self, monkeypatch):
+        monkeypatch.setattr(
+            smoke.subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess(
+                a[0], 0, stdout='banner line\n__HERMES_DEEPSEEK_KEY__:"sk-ok "\n'
+            ),
+        )
+        assert smoke._resolve_key_from_real_home() == "sk-ok"
+
+        monkeypatch.setattr(
+            smoke.subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, stdout='__HERMES_DEEPSEEK_KEY__:"sk-bad"\n'),
+        )
+        assert smoke._resolve_key_from_real_home() == ""
+
+        monkeypatch.setattr(
+            smoke.subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout="noisy stdout without sentinel\n"),
+        )
+        assert smoke._resolve_key_from_real_home() == ""
+
+        monkeypatch.setattr(
+            smoke.subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout="__HERMES_DEEPSEEK_KEY__:not-json\n"),
+        )
+        assert smoke._resolve_key_from_real_home() == ""
+
+        monkeypatch.setattr(
+            smoke.subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout="__HERMES_DEEPSEEK_KEY__:123\n"),
+        )
+        assert smoke._resolve_key_from_real_home() == ""
+
+        def boom(*a, **kw):
+            raise OSError("no python")
+
+        monkeypatch.setattr(smoke.subprocess, "run", boom)
+        assert smoke._resolve_key_from_real_home() == ""
+
+    def test_report_and_hermes_version(self, monkeypatch, capsys):
+        hermes_cli = types.ModuleType("hermes_cli")
+        hermes_cli.__version__ = "0.22.2"
+        monkeypatch.setitem(sys.modules, "hermes_cli", hermes_cli)
+        assert smoke._hermes_version() == "0.22.2"
+
+        monkeypatch.setitem(sys.modules, "hermes_cli", None)
+        assert smoke._hermes_version() == "unknown"
+
+        monkeypatch.setattr(smoke, "run", lambda args: [Check("ok", "PASS", "done")])
+        assert smoke._report(parse_args(["--current-home"])) == 0
+        out = capsys.readouterr().out
+        assert "current home" in out
+        assert "1 passed, 0 failed, 0 skipped" in out
+
+        def import_fail(_args):
+            raise ImportError("missing tools")
+
+        monkeypatch.setattr(smoke, "run", import_fail)
+        assert smoke._report(parse_args([])) == 2
+        assert "Hermes Agent is not importable" in capsys.readouterr().out
+
+    def test_run_isolated_mirrors_plugin_skips_secrets_and_restores_env(self, monkeypatch, tmp_path):
+        checkout = tmp_path / "checkout"
+        checkout.mkdir()
+        (checkout / "plugin.yaml").write_text("name: web-deepseek\n", encoding="utf-8")
+        (checkout / "__init__.py").write_text("", encoding="utf-8")
+        (checkout / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        (checkout / "bench").mkdir()
+        (checkout / "bench" / "big.json").write_text("{}", encoding="utf-8")
+
+        monkeypatch.setattr(smoke, "plugin_dir_to_mirror", lambda: checkout)
+        monkeypatch.setattr(smoke, "_resolve_key_from_real_home", lambda: "sk-real")
+        monkeypatch.delenv("HERMES_HOME", raising=False)
+        monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+
+        observed = {}
+
+        def fake_checks(args, *, isolated):
+            home = Path(smoke.os.environ["HERMES_HOME"])
+            observed["isolated"] = isolated
+            observed["key"] = smoke.os.environ.get("DEEPSEEK_API_KEY")
+            observed["config"] = (home / "config.yaml").read_text(encoding="utf-8")
+            observed["mirrored_init"] = (home / "plugins" / smoke.PLUGIN_ID / "__init__.py").is_file()
+            observed["copied_env"] = (home / "plugins" / smoke.PLUGIN_ID / ".env").exists()
+            observed["copied_bench"] = (home / "plugins" / smoke.PLUGIN_ID / "bench").exists()
+            observed["home"] = home
+            return [Check("ok", "PASS")]
+
+        monkeypatch.setattr(smoke, "_run_checks", fake_checks)
+        assert smoke.run(parse_args([])) == [Check("ok", "PASS")]
+        assert observed["isolated"] is True
+        assert observed["key"] == "sk-real"
+        assert "backend: deepseek" in observed["config"]
+        assert observed["mirrored_init"] is True
+        assert observed["copied_env"] is False
+        assert observed["copied_bench"] is False
+        assert not observed["home"].exists()
+        assert "HERMES_HOME" not in smoke.os.environ
+        assert "DEEPSEEK_API_KEY" not in smoke.os.environ
+
+        # keep-home preserves the directory and restores pre-existing env vars
+        monkeypatch.setenv("HERMES_HOME", "/keep/me")
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-orig")
+        smoke.run(parse_args(["--keep-home"]))
+        assert observed["home"].exists()
+        assert smoke.os.environ["HERMES_HOME"] == "/keep/me"
+        assert smoke.os.environ["DEEPSEEK_API_KEY"] == "sk-orig"
+
+    def _install_hermes_stubs(self, monkeypatch, *, provider=None, env_key="", missing_mode=False):
+        if provider is None:
+            provider = object()
+        tools_pkg = types.ModuleType("tools")
+        tools_pkg.__path__ = []
+        web_tools = types.ModuleType("tools.web_tools")
+
+        def search_tool(query, limit=5):
+            key = smoke.os.environ.get("DEEPSEEK_API_KEY") or env_key
+            if not key:
+                return json.dumps({"success": False, "error": "DEEPSEEK_API_KEY is not set"})
+            if key == smoke._INVALID_KEY:
+                return json.dumps({"success": False, "error": "DeepSeek Search returned HTTP 401: invalid"})
+            row = {
+                "title": "DeepSeek",
+                "url": "https://example.com",
+                "description": "Summary\n[Site · 2026-01-01 · relevance 2.5/3]",
+                "position": 1,
+            }
+            out = {"success": True, "data": {"web": [row]}}
+            if len(query) > 128:
+                out["notice"] = "Query was longer than 128 characters and was shortened"
+            return json.dumps(out)
+
+        async def extract_tool(urls):
+            key = smoke.os.environ.get("DEEPSEEK_API_KEY") or env_key
+            if not key:
+                return json.dumps({"results": [{"url": urls[0], "error": "DEEPSEEK_API_KEY is not set"}]})
+            return json.dumps({"results": [{"url": urls[0], "content": "# Hello"}]})
+
+        web_tools.web_search_tool = search_tool
+        web_tools.web_extract_tool = extract_tool
+        web_tools._ensure_web_plugins_loaded = lambda: None
+
+        agent_pkg = types.ModuleType("agent")
+        agent_pkg.__path__ = []
+        registry = types.ModuleType("agent.web_search_registry")
+        registered = []
+        registry.register_provider = lambda p: registered.append(p)
+        registry.get_provider = lambda name: None if missing_mode else (registered[-1] if registered else provider)
+
+        provider_mod = types.ModuleType("agent.web_search_provider")
+
+        class _Base:
+            pass
+
+        provider_mod.ProviderBase = _Base
+        provider_mod.WebSearchProvider = _Base
+        provider_mod.get_provider_env = lambda name: (smoke.os.environ.get(name, "") or env_key).strip()
+
+        monkeypatch.setitem(sys.modules, "tools", tools_pkg)
+        monkeypatch.setitem(sys.modules, "tools.web_tools", web_tools)
+        monkeypatch.setitem(sys.modules, "agent", agent_pkg)
+        monkeypatch.setitem(sys.modules, "agent.web_search_registry", registry)
+        monkeypatch.setitem(sys.modules, "agent.web_search_provider", provider_mod)
+        return registered
+
+    def test_run_checks_current_home_uses_get_provider_env_from_dotenv(self, monkeypatch):
+        self._install_hermes_stubs(monkeypatch, env_key="sk-from-dotenv")
+        monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+        checks = smoke.run(parse_args(["--current-home"]))
+        assert all(c.status == "PASS" for c in checks)
+        assert [c.name for c in checks] == [
+            "plugin registered",
+            "API key available",
+            "live web_search",
+            "live web_extract",
+            "long-query notice",
+        ]
+
+    def test_run_checks_isolated_paths_and_flags(self, monkeypatch):
+        # 1. Missing provider
+        self._install_hermes_stubs(monkeypatch, missing_mode=True)
+        monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+        checks = smoke._run_checks(parse_args([]), isolated=True)
+        assert len(checks) == 1 and checks[0].status == "FAIL"
+
+        # 2. Isolated without API key skips live checks after free error checks
+        self._install_hermes_stubs(monkeypatch)
+        checks = smoke._run_checks(parse_args([]), isolated=True)
+        assert [(c.name, c.status) for c in checks] == [
+            ("plugin registered", "PASS"),
+            ("missing-key error path (search)", "PASS"),
+            ("missing-key error path (extract)", "PASS"),
+            ("invalid-key error path", "PASS"),
+            ("API key available", "SKIP"),
+        ]
+
+        # 3. --register + --skip-live with key present
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-live")
+        registered = self._install_hermes_stubs(monkeypatch)
+        checks = smoke._run_checks(parse_args(["--register", "--skip-live"]), isolated=True)
+        assert len(registered) == 1
+        assert checks[-1] == Check("live checks", "SKIP", "--skip-live")
+
+        # 4. --quick skips long-query notice
+        checks = smoke._run_checks(parse_args(["--quick"]), isolated=True)
+        assert [c.name for c in checks][-2:] == ["live web_search", "live web_extract"]

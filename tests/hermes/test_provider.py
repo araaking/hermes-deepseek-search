@@ -15,17 +15,19 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import importlib.metadata
 import inspect
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
 import pytest
 
-from hermes_deepseek_search.core import DEFAULT_BASE_URL, DeepSeekClient
-from hermes_deepseek_search.hermes import cli, register
+from hermes_deepseek_search.core import DEFAULT_BASE_URL, DeepSeekClient, ValidationError
+from hermes_deepseek_search.hermes import _sync, cli, register
 from hermes_deepseek_search.hermes._sync import run_sync
 from hermes_deepseek_search.hermes.provider import DeepSeekWebSearchProvider
 from hermes_deepseek_search.hermes.settings import ProviderSettings
@@ -137,7 +139,10 @@ class TestSearch:
         assert recorder.body() == {"query": "DeepSeek V4", "count": 5, "need_content": False}
         assert recorder.requests[0].headers["authorization"] == "Bearer sk-test"
 
-    @pytest.mark.parametrize(("limit", "count"), [(5, 5), (100, 50), (0, 1), ("abc", 5), (None, 5)])
+    @pytest.mark.parametrize(
+        ("limit", "count"),
+        [(5, 5), (100, 50), (0, 1), ("abc", 5), (None, 5), (float("inf"), 5), (True, 5)],
+    )
     def test_limit_maps_to_count(self, make_provider, api_key, recorder, limit, count):
         make_provider([_ok({"results": []})]).search("q", limit=limit)
         assert recorder.body()["count"] == count
@@ -215,6 +220,41 @@ class TestSearch:
         assert client._base_url == "https://proxy.example"
         assert client._max_retries == 4
 
+    def test_unstripped_get_provider_env_handled_defensively(self, make_provider, monkeypatch):
+        from hermes_deepseek_search.hermes import provider as provider_mod
+
+        monkeypatch.setattr(provider_mod, "get_provider_env", lambda _k: "   ")
+        p = make_provider([_ok({"results": []})])
+        assert p.is_available() is False
+        assert p.search("q") == {"success": False, "error": "DEEPSEEK_API_KEY is not set"}
+
+        monkeypatch.setattr(provider_mod, "get_provider_env", lambda _k: " sk-trimmed ")
+        assert p.is_available() is True
+        assert p.search("q")["success"] is True
+
+    def test_search_close_failure_and_slow_close_keep_results(self, api_key, caplog):
+        class BadClose(DeepSeekClient):
+            async def aclose(self) -> None:
+                raise RuntimeError("close boom")
+
+        class SlowClose(DeepSeekClient):
+            async def aclose(self) -> None:
+                await asyncio.sleep(0.25)
+                await super().aclose()
+
+        transport = httpx.MockTransport(lambda r: _ok({"results": [_ITEM]}))
+        with caplog.at_level("WARNING"):
+            res = DeepSeekWebSearchProvider(client_factory=lambda k: BadClose(k, transport=transport)).search("q")
+        assert res["success"] is True
+        assert len(res["data"]["web"]) == 1
+        assert "closing the HTTP client failed" in caplog.text
+
+        res2 = DeepSeekWebSearchProvider(
+            client_factory=lambda k: SlowClose(k, transport=transport), search_deadline=0.1
+        ).search("q")
+        assert res2["success"] is True
+        assert len(res2["data"]["web"]) == 1
+
 
 # ---------------------------------------------------------------------------
 # extract()
@@ -279,10 +319,11 @@ class TestExtract:
         assert recorder.requests == []
 
     async def test_unknown_kwargs_ignored(self, make_provider, api_key):
-        out = await make_provider([_ok({"title": "A", "content": "x"})]).extract(
+        body = "x" * 30
+        out = await make_provider([_ok({"title": "A", "content": body})]).extract(
             ["https://a.example"], format="html", include_raw=True, max_chars=10
         )
-        assert out[0]["content"] == "x"
+        assert out[0]["content"] == body
 
     async def test_duplicate_urls_kept(self, make_provider, api_key, recorder):
         out = await make_provider([_ok({"title": "A", "content": "x"})]).extract(
@@ -337,6 +378,24 @@ class TestExtract:
         assert out[0]["content"] == "ok"
         assert out[1]["error"] == "DeepSeek extract failed: kaboom"
 
+    async def test_deadline_with_queued_tasks_under_semaphore(self, api_key):
+        class SlowAfterFirst(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                if b"first" in request.content:
+                    return httpx.Response(200, json={"title": "T", "content": "ok"})
+                await asyncio.sleep(5)
+                return httpx.Response(200, json={"title": "T", "content": "late"})
+
+        provider = DeepSeekWebSearchProvider(
+            ProviderSettings(extract_concurrency=1),
+            client_factory=lambda k: DeepSeekClient(k, transport=SlowAfterFirst()),
+            extract_deadline=0.15,
+        )
+        out = await provider.extract(["https://first.example", "https://second.example", "https://third.example"])
+        assert out[0]["content"] == "ok"
+        assert out[1]["error"] == "DeepSeek Fetch did not finish within 0.15s"
+        assert out[2]["error"] == "DeepSeek Fetch did not finish within 0.15s"
+
     async def test_client_factory_failure(self, api_key):
         def broken_factory(key: str) -> DeepSeekClient:
             raise RuntimeError("no client")
@@ -370,6 +429,49 @@ class TestRunSync:
     def test_exception_propagates(self):
         with pytest.raises(ValueError, match="nope"):
             run_sync(_raise)
+
+    async def test_propagates_contextvars_and_skips_wait_on_keyboard_interrupt(self, monkeypatch):
+        var: contextvars.ContextVar[str] = contextvars.ContextVar("var", default="unset")
+        token = var.set("from-async-caller")
+        try:
+            assert run_sync(lambda: _value(var.get())) == "from-async-caller"
+        finally:
+            var.reset(token)
+
+        calls: list[tuple[bool, bool]] = []
+
+        class _InterruptPool:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def submit(self, *args, **kwargs):
+                class _Fut:
+                    def result(self):
+                        raise KeyboardInterrupt
+
+                return _Fut()
+
+            def shutdown(self, wait=True, cancel_futures=False):
+                calls.append((wait, cancel_futures))
+
+        with monkeypatch.context() as m:
+            m.setattr(_sync, "ThreadPoolExecutor", _InterruptPool)
+            with pytest.raises(KeyboardInterrupt):
+                run_sync(lambda: _value(1))
+        assert calls == [(False, True)]
+
+        # Normal exceptions still wait=True
+        normal_calls: list[tuple[bool, bool]] = []
+        orig_shutdown = ThreadPoolExecutor.shutdown
+
+        def spy_shutdown(self, wait=True, *, cancel_futures=False):
+            normal_calls.append((wait, cancel_futures))
+            return orig_shutdown(self, wait=wait, cancel_futures=cancel_futures)
+
+        monkeypatch.setattr(ThreadPoolExecutor, "shutdown", spy_shutdown)
+        with pytest.raises(ValueError, match="nope"):
+            run_sync(_raise)
+        assert normal_calls == [(True, False)]
 
 
 # ---------------------------------------------------------------------------
@@ -420,6 +522,42 @@ class TestSettings:
 
     def test_ctx_without_get_config(self):
         assert ProviderSettings.from_ctx(object()) == ProviderSettings()
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"extract_concurrency": 0},
+            {"extract_concurrency": -1},
+            {"extract_concurrency": 26},
+            {"extract_concurrency": True},
+            {"max_retries": -1},
+            {"max_retries": 6},
+            {"min_rerank_score": -0.1},
+            {"min_rerank_score": 3.5},
+            {"min_rerank_score": float("nan")},
+            {"base_url": "http://proxy.example"},
+            {"base_url": "https://user:pw@proxy.example"},
+            {"base_url": 123},
+        ],
+    )
+    def test_direct_construction_validates_bounds(self, kwargs):
+        with pytest.raises(ValidationError):
+            ProviderSettings(**kwargs)
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"search_deadline": 0},
+            {"search_deadline": -1},
+            {"search_deadline": float("nan")},
+            {"search_deadline": True},
+            {"extract_deadline": 0},
+            {"extract_deadline": float("inf")},
+        ],
+    )
+    def test_provider_validates_deadlines(self, kwargs):
+        with pytest.raises(ValidationError):
+            DeepSeekWebSearchProvider(**kwargs)
 
 
 # ---------------------------------------------------------------------------

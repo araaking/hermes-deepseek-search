@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -22,6 +23,7 @@ from hermes_deepseek_search.core import (
     API_KEY_ENV,
     DeepSeekClient,
     DeepSeekError,
+    ValidationError,
     truncation_notice,
     unescape_markdown,
 )
@@ -60,10 +62,21 @@ class DeepSeekWebSearchProvider(WebSearchProvider):
         extract_deadline: float = _EXTRACT_DEADLINE_S,
         search_deadline: float = _SEARCH_DEADLINE_S,
     ) -> None:
+        for deadline_name, deadline_val in (
+            ("extract_deadline", extract_deadline),
+            ("search_deadline", search_deadline),
+        ):
+            if (
+                isinstance(deadline_val, bool)
+                or not isinstance(deadline_val, int | float)
+                or not math.isfinite(deadline_val)
+                or deadline_val <= 0
+            ):
+                raise ValidationError(f"{deadline_name} must be a positive finite number")
         self._settings = settings or ProviderSettings()
         self._client_factory = client_factory or self._default_client
-        self._extract_deadline = extract_deadline
-        self._search_deadline = search_deadline
+        self._extract_deadline = float(extract_deadline)
+        self._search_deadline = float(search_deadline)
 
     @property
     def name(self) -> str:
@@ -73,8 +86,11 @@ class DeepSeekWebSearchProvider(WebSearchProvider):
     def display_name(self) -> str:
         return self.DISPLAY_NAME
 
+    def _get_api_key(self) -> str:
+        return (get_provider_env(self.KEY_ENV) or "").strip()
+
     def is_available(self) -> bool:
-        return bool(get_provider_env(self.KEY_ENV))
+        return bool(self._get_api_key())
 
     def supports_search(self) -> bool:
         return True
@@ -96,7 +112,7 @@ class DeepSeekWebSearchProvider(WebSearchProvider):
     # --- web_search (sync) -------------------------------------------------------------------------------------
 
     def search(self, query: str, limit: int = 5) -> dict[str, Any]:
-        api_key = get_provider_env(self.KEY_ENV)
+        api_key = self._get_api_key()
         if not api_key:
             return search_fail(f"{self.KEY_ENV} is not set")
         try:
@@ -110,13 +126,22 @@ class DeepSeekWebSearchProvider(WebSearchProvider):
             return search_fail(f"DeepSeek search failed: {exc}")
 
     async def _search_async(self, api_key: str, query: str, limit: int) -> dict[str, Any]:
-        try:
-            count = max(1, min(int(limit), _MAX_SEARCH_COUNT))
-        except (TypeError, ValueError):
+        if isinstance(limit, bool):
             count = 5
-        async with asyncio.timeout(self._search_deadline):
-            async with self._client_factory(api_key) as client:
+        else:
+            try:
+                count = max(1, min(int(limit), _MAX_SEARCH_COUNT))
+            except (TypeError, ValueError, OverflowError):
+                count = 5
+        client = self._client_factory(api_key)
+        try:
+            async with asyncio.timeout(self._search_deadline):
                 resp = await client.search(query, count=count)
+        finally:
+            try:
+                await client.aclose()
+            except Exception as exc:  # a failed close must not discard search results already obtained
+                logger.warning("DeepSeek search: closing the HTTP client failed: %s", exc)
         kept = [r for r in resp.results if r.rerank_score >= self._settings.min_rerank_score]
         logger.info("DeepSeek Search: %d results (from %d raw, limit %d)", len(kept), len(resp.results), count)
         notice = truncation_notice(resp.query) if resp.query_truncated else None
@@ -130,7 +155,7 @@ class DeepSeekWebSearchProvider(WebSearchProvider):
         urls = list(urls)
         if not urls:
             return []
-        api_key = get_provider_env(self.KEY_ENV)
+        api_key = self._get_api_key()
         if not api_key:
             return [page_error(u, f"{self.KEY_ENV} is not set") for u in urls]
         logger.info("DeepSeek extract: %d URL(s)", len(urls))
@@ -148,7 +173,7 @@ class DeepSeekWebSearchProvider(WebSearchProvider):
                 logger.warning("DeepSeek extract: closing the HTTP client failed: %s", exc)
 
     async def _fetch_all(self, client: DeepSeekClient, urls: list[str]) -> list[dict[str, Any]]:
-        gate = asyncio.Semaphore(self._settings.extract_concurrency)
+        gate = asyncio.Semaphore(max(1, self._settings.extract_concurrency))
 
         async def fetch_one(url: str) -> dict[str, Any]:
             async with gate:

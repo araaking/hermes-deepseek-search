@@ -25,6 +25,7 @@ import pytest
 import hermes_deepseek_search
 from hermes_deepseek_search.hermes import cli
 from hermes_deepseek_search.hermes.provider import DeepSeekWebSearchProvider
+from hermes_deepseek_search.hermes.settings import ProviderSettings
 from tests.hermes.conftest import FakeContext
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -115,6 +116,35 @@ class TestManifest:
         for name in ("name", "version", "description"):
             assert self._field(name)
 
+    def test_config_schema_matches_provider_settings(self):
+        text = (_ROOT / "plugin.yaml").read_text(encoding="utf-8")
+        lines = text.splitlines()
+        idx = lines.index("config_schema:")
+        schema: dict[str, dict[str, str]] = {}
+        current: str | None = None
+        for line in lines[idx + 1 :]:
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            if not line.startswith(" "):
+                break
+            indent = len(line) - len(line.lstrip())
+            key, _, val = line.strip().partition(":")
+            if indent == 2:
+                current = key
+                schema[current] = {}
+            elif indent == 4 and current is not None:
+                schema[current][key] = val.strip()
+        defaults = ProviderSettings()
+        assert set(schema) == {"min_rerank_score", "max_retries", "base_url", "extract_concurrency"}
+        assert float(schema["min_rerank_score"]["default"]) == defaults.min_rerank_score
+        assert schema["min_rerank_score"]["type"] == "float"
+        assert int(schema["max_retries"]["default"]) == defaults.max_retries
+        assert schema["max_retries"]["type"] == "int"
+        assert schema["base_url"]["default"] == defaults.base_url
+        assert schema["base_url"]["type"] == "str"
+        assert int(schema["extract_concurrency"]["default"]) == defaults.extract_concurrency
+        assert schema["extract_concurrency"]["type"] == "int"
+
 
 class TestCli:
     @staticmethod
@@ -146,6 +176,10 @@ class TestCli:
         monkeypatch.delenv("PYTHONPATH", raising=False)
         _, env = cli.smoke_command([])
         assert env["PYTHONPATH"] == str(Path(hermes_deepseek_search.__file__).resolve().parent.parent)
+
+    def test_smoke_command_strips_leading_double_dash(self):
+        cmd, _ = cli.smoke_command(["--", "--skip-live", "--quick"])
+        assert cmd == [sys.executable, "-m", "hermes_deepseek_search.smoke", "--skip-live", "--quick"]
 
     def test_handle_returns_child_exit_code(self, monkeypatch):
         seen = {}

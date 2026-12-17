@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import TypeVar
@@ -18,8 +19,16 @@ def run_sync(factory: Callable[[], Awaitable[T]]) -> T:
         asyncio.get_running_loop()
     except RuntimeError:
         return asyncio.run(_await(factory))
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="deepseek-search") as pool:
-        return pool.submit(lambda: asyncio.run(_await(factory))).result()
+    ctx = contextvars.copy_context()
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="deepseek-search")
+    wait = True
+    try:
+        return pool.submit(ctx.run, lambda: asyncio.run(_await(factory))).result()
+    except BaseException as exc:
+        wait = isinstance(exc, Exception)
+        raise
+    finally:
+        pool.shutdown(wait=wait, cancel_futures=not wait)
 
 
 async def _await(factory: Callable[[], Awaitable[T]]) -> T:

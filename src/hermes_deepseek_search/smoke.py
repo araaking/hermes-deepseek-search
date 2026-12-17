@@ -18,7 +18,9 @@ Exit codes: 0 all passed, 1 a check failed, 2 Hermes is not importable.
 from __future__ import annotations
 
 import argparse
+import importlib.machinery
 import importlib.metadata
+import importlib.util
 import json
 import os
 import shutil
@@ -38,6 +40,21 @@ PROVIDER_NAME = "deepseek"
 _INVALID_KEY = "sk-invalid-hermes-deepseek-smoke"
 _LONG_QUERY = " ".join(["deepseek"] * 20)  # 179 chars → forces the 128-char truncation notice
 _METADATA_MARK = "relevance "  # every DeepSeek row ends with "[… relevance x.y/3 …]"
+_KEY_SENTINEL = "__HERMES_DEEPSEEK_KEY__:"
+_HERMES_MISSING = "Hermes Agent is not importable ({exc}). Run it through Hermes instead: hermes web-deepseek smoke"
+_MIRROR_IGNORE = (
+    ".git",
+    ".venv",
+    "__pycache__",
+    "tests",
+    "docs",
+    "dist",
+    ".env",
+    ".env.*",
+    "bench",
+    ".pytest_cache",
+    ".ruff_cache",
+)
 
 Status = Literal["PASS", "FAIL", "SKIP"]
 
@@ -168,26 +185,48 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _check_hermes_importable() -> None:
+    """Verify Hermes modules are findable without importing them before isolated ``HERMES_HOME`` is set."""
+    for fullname in ("tools.web_tools", "agent.web_search_registry"):
+        if fullname in sys.modules:
+            if sys.modules[fullname] is None:
+                raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+            continue
+        pkg, _, _ = fullname.partition(".")
+        if pkg in sys.modules:
+            mod = sys.modules[pkg]
+            if mod is None:
+                raise ModuleNotFoundError(f"No module named {pkg!r}", name=pkg)
+            search_paths = getattr(mod, "__path__", None)
+        else:
+            pkg_spec = importlib.util.find_spec(pkg)
+            if pkg_spec is None:
+                raise ModuleNotFoundError(f"No module named {pkg!r}", name=pkg)
+            search_paths = pkg_spec.submodule_search_locations
+        if search_paths is None or importlib.machinery.PathFinder.find_spec(fullname, list(search_paths)) is None:
+            raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     args = parse_args(argv)
     try:
-        import tools.web_tools  # noqa: F401
-        from agent import web_search_registry  # noqa: F401
+        _check_hermes_importable()
     except ImportError as exc:
-        print(f"Hermes Agent is not importable ({exc}). Run it through Hermes instead: hermes web-deepseek smoke")
+        print(_HERMES_MISSING.format(exc=exc))
         return 2
     return _report(args)
 
 
-# --- Everything below drives a real Hermes install; exercised by the pre-flight, not unit tests. -----------------
-
-
-def _report(args: argparse.Namespace) -> int:  # pragma: no cover
+def _report(args: argparse.Namespace) -> int:
+    try:
+        checks = run(args)
+    except ImportError as exc:
+        print(_HERMES_MISSING.format(exc=exc))
+        return 2
     mode = "current home" if args.current_home else "isolated home (keyless rescue off)"
     print(f"Hermes Agent {_hermes_version()} · hermes-deepseek-search {__version__} · {mode}")
-    checks = run(args)
     for check in checks:
         print(check.line())
     text, code = summarize(checks)
@@ -195,7 +234,7 @@ def _report(args: argparse.Namespace) -> int:  # pragma: no cover
     return code
 
 
-def _hermes_version() -> str:  # pragma: no cover
+def _hermes_version() -> str:
     try:
         import hermes_cli
 
@@ -204,44 +243,70 @@ def _hermes_version() -> str:  # pragma: no cover
         return "unknown"
 
 
-def _resolve_key_from_real_home() -> str:  # pragma: no cover
+def _resolve_key_from_real_home() -> str:
     """DEEPSEEK_API_KEY as Hermes sees it in the REAL home (env, then <home>/.env), read in a child process so
     no config cache leaks into the isolated run. Never printed."""
-    code = f"from agent.web_search_provider import get_provider_env as g; print(g({API_KEY_ENV!r}))"
+    code = (
+        "import json; "
+        "from agent.web_search_provider import get_provider_env as g; "
+        f"print({_KEY_SENTINEL!r} + json.dumps((g({API_KEY_ENV!r}) or '').strip()))"
+    )
     try:
         out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=False)
     except (OSError, subprocess.SubprocessError):
         return ""
-    lines = out.stdout.strip().splitlines()
-    return lines[-1].strip() if lines else ""
+    if out.returncode != 0:
+        return ""
+    for line in reversed(out.stdout.splitlines()):
+        if line.startswith(_KEY_SENTINEL):
+            try:
+                value = json.loads(line[len(_KEY_SENTINEL) :])
+            except ValueError:
+                return ""
+            return value.strip() if isinstance(value, str) else ""
+    return ""
 
 
-def run(args: argparse.Namespace) -> list[Check]:  # pragma: no cover
+def run(args: argparse.Namespace) -> list[Check]:
     isolated = not args.current_home
-    if isolated and not os.environ.get(API_KEY_ENV, "").strip():
-        key = _resolve_key_from_real_home()
-        if key:
-            os.environ[API_KEY_ENV] = key
-    home = None
-    if isolated:
-        home = tempfile.mkdtemp(prefix="deepseek-smoke-")
-        with open(os.path.join(home, "config.yaml"), "w", encoding="utf-8") as fh:
-            fh.write(isolated_config_text())
-        plugin_dir = plugin_dir_to_mirror()
-        if plugin_dir is not None and not args.register:
-            ignore = shutil.ignore_patterns(".git", ".venv", "__pycache__", "tests", "docs", "dist")
-            shutil.copytree(plugin_dir, os.path.join(home, "plugins", PLUGIN_ID), ignore=ignore)
-        os.environ["HERMES_HOME"] = home
+    prev_hermes_home = os.environ.get("HERMES_HOME")
+    prev_api_key = os.environ.get(API_KEY_ENV)
+    home: str | None = None
     try:
+        if isolated and not os.environ.get(API_KEY_ENV, "").strip():
+            key = _resolve_key_from_real_home()
+            if key:
+                os.environ[API_KEY_ENV] = key
+        if isolated:
+            home = tempfile.mkdtemp(prefix="deepseek-smoke-")
+            with open(os.path.join(home, "config.yaml"), "w", encoding="utf-8") as fh:
+                fh.write(isolated_config_text())
+            plugin_dir = plugin_dir_to_mirror()
+            if plugin_dir is not None and not args.register:
+                shutil.copytree(
+                    plugin_dir,
+                    os.path.join(home, "plugins", PLUGIN_ID),
+                    ignore=shutil.ignore_patterns(*_MIRROR_IGNORE),
+                )
+            os.environ["HERMES_HOME"] = home
         return _run_checks(args, isolated=isolated)
     finally:
+        if prev_hermes_home is None:
+            os.environ.pop("HERMES_HOME", None)
+        else:
+            os.environ["HERMES_HOME"] = prev_hermes_home
+        if prev_api_key is None:
+            os.environ.pop(API_KEY_ENV, None)
+        else:
+            os.environ[API_KEY_ENV] = prev_api_key
         if home and not args.keep_home:
             shutil.rmtree(home, ignore_errors=True)
 
 
-def _run_checks(args: argparse.Namespace, *, isolated: bool) -> list[Check]:  # pragma: no cover
+def _run_checks(args: argparse.Namespace, *, isolated: bool) -> list[Check]:
     import tools.web_tools as web_tools
     from agent import web_search_registry as registry
+    from agent.web_search_provider import get_provider_env
     from tools.web_tools import web_extract_tool, web_search_tool
 
     from hermes_deepseek_search.hermes._sync import run_sync
@@ -252,6 +317,8 @@ def _run_checks(args: argparse.Namespace, *, isolated: bool) -> list[Check]:  # 
         registry.register_provider(DeepSeekWebSearchProvider())
     checks: list[Check] = []
     key = os.environ.get(API_KEY_ENV, "").strip()
+    if not key and not isolated:
+        key = (get_provider_env(API_KEY_ENV) or "").strip()
 
     def search(query: str) -> dict[str, Any]:
         return json.loads(web_search_tool(query, limit=5))
